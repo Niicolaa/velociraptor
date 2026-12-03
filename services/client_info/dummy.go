@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Velocidex/ordereddict"
+	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -99,7 +100,15 @@ func (self DummyClientInfoManager) SetMetadata(ctx context.Context,
 	return utils.NotImplementedError
 }
 
-func (self DummyClientInfoManager) ValidateClientId(client_id string) error {
+func (self DummyClientInfoManager) ModifyMetadata(
+	ctx context.Context, config_obj *config_proto.Config,
+	client_id, principal string, cb func(*ordereddict.Dict) (
+		new_metadata *ordereddict.Dict, err error)) error {
+	return utils.NotImplementedError
+}
+
+func (self DummyClientInfoManager) ValidateClientId(
+	client_id string, server_ok bool) error {
 	return utils.NotImplementedError
 }
 

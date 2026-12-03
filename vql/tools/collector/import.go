@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -174,6 +175,8 @@ func (self ImportCollectionFunction) importHunt(
 		return nil, err
 	}
 
+	principal := vql_subsystem.GetPrincipal(scope)
+
 	for _, item := range directory_listing {
 		if !item.IsDir() || item.Name() == "results" || item.Name() == "uploads" {
 			continue
@@ -204,7 +207,8 @@ func (self ImportCollectionFunction) importHunt(
 						FlowId:   flow.SessionId,
 					},
 				})},
-			artifacts.HUNT_MODIFICATIONS)
+			artifacts.HUNT_MODIFICATIONS.
+				WithSuperUser().WithFrom(principal))
 	}
 
 	return hunt_info, nil
@@ -264,7 +268,13 @@ func (self ImportCollectionFunction) importFlow(
 
 	// Write the flow and update indexes
 	err = launcher.Storage().WriteFlow(ctx, config_obj,
-		collection_context, utils.BackgroundWriter)
+		collection_context,
+		services.GetFlowOptions{
+			// The Request in the imported collection is full, so
+			// store it.
+			Request: true,
+		},
+		utils.BackgroundWriter)
 	if err != nil {
 		return nil, err
 	}
@@ -340,6 +350,8 @@ func (self ImportCollectionFunction) importFlow(
 		Set("FlowId", collection_context.SessionId).
 		Set("ClientId", collection_context.ClientId)
 
+	principal := vql_subsystem.GetPrincipal(scope)
+
 	journal, err := services.GetJournal(config_obj)
 	if err != nil {
 		return nil, err
@@ -347,6 +359,7 @@ func (self ImportCollectionFunction) importFlow(
 	err = journal.PushRowsToArtifact(ctx, config_obj,
 		[]*ordereddict.Dict{row},
 		artifacts.FLOW_COMPLETION.
+			WithSuperUser().WithFrom(principal).
 			WithClientId(collection_context.ClientId).
 			WithFlowId(collection_context.SessionId))
 
@@ -370,7 +383,9 @@ func (self ImportCollectionFunction) importHuntObject(
 	} else {
 		// If it has a hunt id, see if it already exists,
 		// create a new one if so.
-		_, pres := hunt_disp.GetHunt(ctx, hunt.HuntId)
+		_, pres := hunt_disp.GetHunt(ctx,
+			services.GetHuntOptions{Request: false},
+			hunt.HuntId)
 		if pres {
 			hunt.HuntId = hunt_dispatcher.GetNewHuntId()
 		}
@@ -404,17 +419,9 @@ func (self ImportCollectionFunction) ensureClientId(
 	hostname string) (string, error) {
 
 	// Check if the client is already known.
-	client_info_manager, err := services.GetClientInfoManager(config_obj)
-	if err != nil {
-		return "", err
-	}
-
-	// Check to see if we know about this client id. If we do
-	// then just return the same client id as in the
-	// container.
-	record, err := client_info_manager.Get(ctx, client_id)
+	_, err := services.GetClientInfoItem(ctx, config_obj, client_id, services.CheckForPresence)
 	if err == nil {
-		return record.ClientId, nil
+		return client_id, nil
 	}
 
 	// If we get here we don't know the client so we just create a
@@ -502,7 +509,7 @@ func (self ImportCollectionFunction) getClientIdFromHostnameOrCollection(
 				// Make the client id based on the host id. This is used
 				// to ensure that the client id is consistent each time
 				// the offline collector is run on the same endpoint.
-				client_id = "C." + strings.TrimPrefix(host_id, "C.")
+				client_id = hostIDtoClientId(host_id)
 			}
 		}
 
@@ -510,6 +517,9 @@ func (self ImportCollectionFunction) getClientIdFromHostnameOrCollection(
 		if client_id == "" {
 			client_id, _ = host_info.GetString("client_id")
 		}
+
+		// Remove the org from the client id
+		client_id = utils.ClientIdFromSource(client_id)
 
 		if client_id != "" {
 			scope.Log(
@@ -556,7 +566,7 @@ func (self ImportCollectionFunction) copyResultSet(
 	defer rs_writer.Close()
 
 	// Copy the file into the results set 100 rows at the time.
-	reader := bufio.NewReader(fd)
+	reader := bufio.NewReaderSize(fd, constants.BLOCK_SIZE)
 	count := uint64(0)
 	buffer := bytes.Buffer{}
 
@@ -760,6 +770,12 @@ func (self ImportCollectionFunction) UploadMetadataTransform(
 
 		return in
 	}
+}
+
+var clientIdValidChars = regexp.MustCompile(`(?i)[^a-z0-9]+`)
+
+func hostIDtoClientId(host_id string) string {
+	return "C." + clientIdValidChars.ReplaceAllString(strings.TrimPrefix(host_id, "C."), "_")
 }
 
 func init() {

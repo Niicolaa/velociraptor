@@ -1,0 +1,144 @@
+
+Workspace symbols for query:
+[
+ {
+  "name": "Artifact",
+  "kind": 5,
+  "location": null
+ },
+ {
+  "name": "MyVar",
+  "kind": 13,
+  "location": {
+   "uri": "file:///XXX",
+   "range": {
+    "start": {
+     "line": 0,
+     "character": 0
+    },
+    "end": {
+     "line": 1,
+     "character": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "OtherVar",
+  "kind": 13,
+  "location": {
+   "uri": "file:///XXX",
+   "range": {
+    "start": {
+     "line": 1,
+     "character": 0
+    },
+    "end": {
+     "line": 2,
+     "character": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "add_client_monitoring",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "add_server_monitoring",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "adx_upload",
+  "kind": 5,
+  "location": null
+ },
+ {
+  "name": "alert",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "all",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "amsi",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "any",
+  "kind": 12,
+  "location": null
+ },
+ {
+  "name": "array",
+  "kind": 12,
+  "location": null
+ 
+ ...  Elided .... 
+
+
+Workspace symbols for query:Var
+[
+ {
+  "name": "MyVar",
+  "kind": 13,
+  "location": {
+   "uri": "file:///XXX",
+   "range": {
+    "start": {
+     "line": 0,
+     "character": 0
+    },
+    "end": {
+     "line": 1,
+     "character": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "OtherVar",
+  "kind": 13,
+  "location": {
+   "uri": "file:///XXX",
+   "range": {
+    "start": {
+     "line": 1,
+     "character": 0
+    },
+    "end": {
+     "line": 2,
+     "character": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "efivariables",
+  "kind": 5,
+  "location": null
+ }
+]
+
+Workspace symbols for query:pslist
+[
+ {
+  "name": "process_tracker_pslist",
+  "kind": 5,
+  "location": null
+ },
+ {
+  "name": "pslist",
+  "kind": 5,
+  "location": null
+ }
+]
+
+Workspace symbols for query:XXXXXX
+[]

@@ -14,9 +14,11 @@
     overflow: visible;
 }
 
-.notebook-cell.selected {
+.notebook-cell.selected,
+.notebook-cell:hover {
     border-color: #ababab;
 }
+
 
 .notebook-input {
     border-radius: 2px;
@@ -122,13 +124,21 @@ div.dt-buttons {
     color: var(--color-sidebar-disabled-foreground);
     margin: 0;
     border-radius: 0;
-    margin-right: 50px;
+    margin-right: 10px;
     width: stretch;
 }
 
 .shell-output-container .accordion-body pre {
     color: var(--color-foreground);
     border-radius: 0;
+}
+
+.shell-output-container .accordion-button, .accordion-button:not(.collapsed) {
+    border-bottom-style: none !important;
+}
+
+.shell-output-container .accordion-body {
+    border-top-style: none;
 }
 
 .shell-command .velo-ace-editor {
@@ -163,6 +173,7 @@ div.dt-buttons {
 
 .shell-output-container .row {
     width: 100%;
+    --bs-gutter-x: 0;
 }
 
 .shell-results {
@@ -209,4 +220,10 @@ div.dt-buttons {
 .shell-output-container pre.shell-command-pending {
     background-color: var(--color-accent-25);
     color: var(--color-warning-color);
+}
+
+.repeat-button {
+    margin-top: -7px;
+    padding-top: 5px;
+    padding-bottom: 5px;
 }

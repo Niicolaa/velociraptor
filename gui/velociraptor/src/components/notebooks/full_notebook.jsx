@@ -52,7 +52,7 @@ class FullScreenNotebook extends React.Component {
         let notebook_id = this.props.match && this.props.match.params &&
             this.props.match.params.notebook_id;
 
-        if (!notebook_id) {
+        if (!notebook_id || notebook_id == "new") {
             return;
         }
 
@@ -74,7 +74,6 @@ class FullScreenNotebook extends React.Component {
         if(!notebook_id) {
             return;
         }
-        console.log(notebook_id);
         // Does the notebook id refers to a hunt notebook
         let parts = /^N.(F.[^-]+)-(.+)$/.exec(notebook_id);
         if(!_.isEmpty(parts)) {

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Velocidex/yaml/v2"
 	errors "github.com/go-errors/errors"
 	proto "google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/config"
@@ -20,6 +19,7 @@ import (
 	vsurvey "www.velocidex.com/golang/velociraptor/tools/survey"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 var (
@@ -59,7 +59,7 @@ func generateGUIConfig(datastore_directory, server_config_path, client_config_pa
 	config_obj.Client.ServerUrls = []string{"wss://localhost:8000/"}
 	config_obj.Client.UseSelfSignedSsl = true
 
-	write_back := utils.Join(datastore_directory, "Velociraptor.writeback.%NONCE%.yaml")
+	write_back := filepath.Join(datastore_directory, "Velociraptor.writeback.%NONCE%.yaml")
 	config_obj.Client.WritebackWindows = write_back
 	config_obj.Client.WritebackLinux = write_back
 	config_obj.Client.WritebackDarwin = write_back
@@ -137,7 +137,7 @@ func generateGUIConfig(datastore_directory, server_config_path, client_config_pa
 	fd.Close()
 
 	// Now also write a client config
-	client_config := config.GetClientConfig(config_obj)
+	client_config := config.StripClientConfig(config_obj)
 	client_config.Logging = config_obj.Logging
 
 	serialized, err = yaml.Marshal(client_config)
@@ -218,7 +218,7 @@ func doGUI() error {
 	}
 
 	// Now start the frontend
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	// Now start the frontend services

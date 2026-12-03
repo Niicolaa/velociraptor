@@ -61,6 +61,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
@@ -158,6 +159,18 @@ func (self *HuntManager) ProcessInterrogation(
 	client_id, pres := row.GetString("ClientId")
 	if !pres {
 		return errors.New("ClientId not found")
+	}
+
+	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	// Hunts only run on clients.
+	err = client_info_manager.ValidateClientId(
+		client_id, !services.SERVER_OK)
+	if err != nil {
+		return err
 	}
 
 	return self.participateInRunningHunts(ctx, config_obj, client_id,
@@ -296,6 +309,9 @@ func (self *HuntManager) participateInRunningHunts(ctx context.Context,
 
 	// Hold the lock on the hunt dispatcher as quickly as possible.
 	err = dispatcher.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+		services.GetHuntOptions{
+			Request: false,
+		},
 		func(hunt *api_proto.Hunt) error {
 			if should_participate_cb(hunt) {
 				rows = append(rows, ordereddict.NewDict().
@@ -311,7 +327,8 @@ func (self *HuntManager) participateInRunningHunts(ctx context.Context,
 	// Now send the messages without the lock.
 	for _, r := range rows {
 		journal.PushRowsToArtifactAsync(ctx, config_obj, r,
-			artifacts.HUNT_PARTICIPATION)
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom("HuntManager"))
 	}
 
 	return nil
@@ -346,12 +363,10 @@ func (self *HuntManager) ProcessParticipationWithError(
 	}
 
 	// Get some info about the client
-	client_info_manager, err := services.GetClientInfoManager(config_obj)
-	if err != nil {
-		return err
-	}
-
-	client_info, err := client_info_manager.Get(ctx, participation_row.ClientId)
+	host_os, err := services.GetClientInfoItemString(ctx, config_obj, participation_row.ClientId,
+		func(record *actions_proto.ClientInfo) (string, error) {
+			return record.System, nil
+		})
 	if err != nil {
 		return fmt.Errorf("hunt_manager: failed to get client %v: %w",
 			participation_row.ClientId, err)
@@ -375,7 +390,13 @@ func (self *HuntManager) ProcessParticipationWithError(
 		return err
 	}
 
-	hunt_obj, pres := dispatcher.GetHunt(ctx, participation_row.HuntId)
+	hunt_obj, pres := dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			// Retrieve the full request as we may need to launch the
+			// flow.
+			Request: true,
+		},
+		participation_row.HuntId)
 	if !pres {
 		return fmt.Errorf("Hunt %v not known", participation_row.HuntId)
 	}
@@ -392,7 +413,7 @@ func (self *HuntManager) ProcessParticipationWithError(
 		// Hunt is stopped.
 		return fmt.Errorf("Hunt %v is stopped", participation_row.HuntId)
 
-	} else if !huntMatchesOS(hunt_obj, client_info) {
+	} else if !huntMatchesOS(hunt_obj, services.NewClientOS(host_os)) {
 		// Hunt does not match OS condition
 		return fmt.Errorf("Hunt %v: %v does not match OS condition",
 			participation_row.HuntId, participation_row.ClientId)
@@ -511,7 +532,7 @@ func huntHasExcludeLabel(
 	return true
 }
 
-func huntMatchesOS(hunt_obj *api_proto.Hunt, client_info *services.ClientInfo) bool {
+func huntMatchesOS(hunt_obj *api_proto.Hunt, os services.ClientOS) bool {
 	if hunt_obj.Condition == nil {
 		return true
 	}
@@ -520,7 +541,6 @@ func huntMatchesOS(hunt_obj *api_proto.Hunt, client_info *services.ClientInfo) b
 		return true
 	}
 
-	os := client_info.OS()
 	switch os_condition.Os {
 	case api_proto.HuntOsCondition_WINDOWS:
 		return os == services.Windows

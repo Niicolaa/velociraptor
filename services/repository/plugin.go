@@ -16,10 +16,10 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
+	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/services"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
-	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
 	"www.velocidex.com/golang/vfilter/types"
@@ -119,8 +119,9 @@ func (self *ArtifactRepositoryPlugin) Call(
 				return
 			}
 
-			artifact_name_with_source := artifact_name + "/" + source
+			artifact_name_with_source := paths.FullArtifactName(artifact_name, source)
 
+			// Check for existence.
 			artifact, pres = self.repository.Get(ctx,
 				self.config_obj, artifact_name_with_source)
 			if !pres {
@@ -157,9 +158,10 @@ func (self *ArtifactRepositoryPlugin) Call(
 			}
 		}
 
-		acl_manager, ok := artifacts.GetACLManager(scope)
-		if !ok {
-			acl_manager = acl_managers.NullACLManager{}
+		acl_manager, err := artifacts.GetACLManager(scope)
+		if err != nil {
+			scope.Log("GetACLManager: %v", err)
+			return
 		}
 
 		launcher, err := services.GetLauncher(self.config_obj)
@@ -171,7 +173,8 @@ func (self *ArtifactRepositoryPlugin) Call(
 		requests, err := launcher.CompileCollectorArgs(
 			ctx, self.config_obj, acl_manager, self.repository,
 			services.CompilerOptions{
-				DisablePrecondition: !precondition,
+				DisablePrecondition:  !precondition,
+				SkipUploadConversion: true,
 			},
 			&flows_proto.ArtifactCollectorArgs{
 				Artifacts: []string{artifact_name},

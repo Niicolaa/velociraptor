@@ -236,7 +236,8 @@ message Artifact {
     // Artifact was already compiled.
     bool compiled = 14;
 
-    // The artifact is considered built in and can not be overriden by the GUI
+    // The artifact is considered built in and can not be overriden by
+    // the GUI
     bool built_in = 20;
 
     // The artifact is built into the Velociraptor binary.
@@ -283,6 +284,11 @@ message Tool {
     // The URL to fetch the tool from when we upload it the first
     // time, or when we update.
     string url = 2;
+
+    // A transform to apply when downloading the tool contents. Currently:
+    // 1. Empty string - no transform applied.
+    // 2. "gunzip" - The tool will be decompressed using the gunzip algorithm.
+    string download_transform = 19;
 
     // As an alternative to a url we allow scrapping of GitHub
     // releases using the github API. NOTE: When this method is

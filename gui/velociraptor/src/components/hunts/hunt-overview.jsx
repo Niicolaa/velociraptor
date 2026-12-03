@@ -20,8 +20,10 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import api from '../core/api-service.jsx';
 import {CancelToken} from 'axios';
 import { requestToParameters } from "../flows/utils.jsx";
+import { runArtifact } from "../flows/utils.jsx";
 import AvailableDownloads from "../notebooks/downloads.jsx";
 
+const POLL_TIME = 5000;
 
 export default class HuntOverview extends React.Component {
     static contextType = UserConfig;
@@ -33,11 +35,16 @@ export default class HuntOverview extends React.Component {
 
     state = {
         preparing: false,
+        full_hunt: undefined,
         lock: false,
     }
 
     componentDidMount = () => {
         this.source = CancelToken.source();
+        this.get_hunts_source = CancelToken.source();
+        this.recalc_source = CancelToken.source();
+        this.interval = setInterval(this.loadFullHunt, POLL_TIME);
+        this.loadFullHunt();
 
         // Default state of the lock is set by the user's preferences.
         let lock_password = this.context.traits &&
@@ -47,6 +54,17 @@ export default class HuntOverview extends React.Component {
 
     componentWillUnmount() {
         this.source.cancel("unmounted");
+        this.get_hunts_source.cancel();
+        this.recalc_source.cancel();
+        clearInterval(this.interval);
+    }
+
+    componentDidUpdate(prevProps, prevState, snapshot) {
+        let current_hunt_id = this.props.hunt && this.props.hunt.hunt_id;
+        let prev_hunt_id = prevProps.hunt && prevProps.hunt.hunt_id;
+        if(current_hunt_id != prev_hunt_id) {
+            this.loadFullHunt();
+        }
     }
 
     huntState = () => {
@@ -63,6 +81,49 @@ export default class HuntOverview extends React.Component {
             return "PAUSED";
         }
         return "ERROR";
+    }
+
+    recalcStats = () =>{
+        let hunt_id = this.props.hunt && this.props.hunt.hunt_id;
+        if(!hunt_id || hunt_id === "new"){
+            return;
+        };
+
+        this.setState({recalc: true});
+        api.post("v1/ModifyHunt", {
+            hunt_id: hunt_id,
+            recalculate: true,
+        }, this.recalc_source.token).then(response=>{
+            this.setState({recalc: false});
+            this.loadFullHunt();
+        }).catch(err=>{
+            this.setState({recalc: false});
+            this.loadFullHunt();
+        });
+    }
+
+
+    loadFullHunt = () => {
+        let hunt_id = this.props.hunt && this.props.hunt.hunt_id;
+        if(!hunt_id || hunt_id === "new"){
+            return;
+        };
+
+        this.get_hunts_source.cancel();
+        this.get_hunts_source = CancelToken.source();
+
+        api.get("v1/GetHunt", {
+            hunt_id: hunt_id,
+            include_truncated_request: true,
+        }, this.get_hunts_source.token).then((response) => {
+            if (response.cancel) return;
+
+            if(_.isEmpty(response.data)) {
+                this.setState({full_hunt: {}});
+            } else {
+                this.setState({full_hunt: response.data});
+            }
+        });
     }
 
     prepareDownload = (download_type) => {
@@ -99,6 +160,30 @@ export default class HuntOverview extends React.Component {
             params.csv_format = true;
             break;
 
+        case 'background':
+            // Just fire and forget - the GUI will refresh by itself.
+            api.post("v1/CollectArtifact", {
+                client_id: "server",
+                allow_custom_overrides: true,
+                artifacts: ["Server.Utils.ExportHunt"],
+                specs: [{artifact: "Server.Utils.ExportHunt",
+                         parameters: {env:[{
+                             key: "TargetHuntId",
+                             value: params.hunt_id,
+                         },{
+                             key: "OnlyCombined",
+                             value: "Y",
+                         },{
+                             key: "Format",
+                             value: "JSON",
+                         },{
+                             key: "Password",
+                             value: params.password == "" ? "N" : "Y",
+                         }]}
+                        }],
+            });
+            return;
+
         default:
             return;
         }
@@ -108,15 +193,15 @@ export default class HuntOverview extends React.Component {
                  this.source.token).then(resp=>{
                      this.setState({preparing: false});
                      this.props.fetch_hunts();
+                     this.loadFullHunt();
         });
     }
 
     render() {
-        let hunt = this.props.hunt;
+        let hunt = this.state.full_hunt || this.props.hunt;
         if (!hunt) {
             return <div>{T("Please select a hunt to view above.")}</div>;
         };
-
         let artifacts = hunt.start_request && hunt.start_request.artifacts;
         artifacts = artifacts || [];
 
@@ -223,7 +308,16 @@ export default class HuntOverview extends React.Component {
               </Col>
               <Col sm="6">
               <Card>
-                  <Card.Header>{T("Results")}</Card.Header>
+                <Card.Header>
+                  {T("Results")}
+                  <Button
+                    className="refresh-stats-button"
+                    onClick={this.recalcStats}
+                    variant="outline-default">
+                    <FontAwesomeIcon icon="refresh"
+                                     spin={this.state.recalc}/>
+                  </Button>
+                </Card.Header>
                 <Card.Body>
                   <dl className="row">
                     <dt className="col-4">{T("Total scheduled")}</dt>
@@ -291,6 +385,10 @@ export default class HuntOverview extends React.Component {
                             <Dropdown.Item
                               onClick={() => this.prepareDownload('summary-json')}>
                               {T("Summary (JSON Only)")}
+                            </Dropdown.Item>
+                            <Dropdown.Item
+                              onClick={() => this.prepareDownload("background")}>
+                                {T("Background Export")}
                             </Dropdown.Item>
                           </Dropdown.Menu>
                         </Dropdown>

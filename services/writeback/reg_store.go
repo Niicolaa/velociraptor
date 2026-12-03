@@ -1,3 +1,4 @@
+//go:build windows
 // +build windows
 
 // A writeback store that supports the windows registry.
@@ -8,10 +9,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Velocidex/yaml/v2"
 	"golang.org/x/sys/windows/registry"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 type RegistryWritebackStore struct {
@@ -122,6 +123,12 @@ func (self *RegistryWritebackStore) Load() *config_proto.Writeback {
 
 func GetFileWritebackStore(config_obj *config_proto.Config) WritebackStorer {
 	location, _ := WritebackLocation(config_obj)
+
+	// The pool client uses in-memory writebacks so no files are
+	// written to disk.
+	if strings.HasPrefix(location, "memory://") {
+		return &MemoryWritebackStore{}
+	}
 
 	if strings.HasPrefix(location, "HKLM\\") {
 		return &RegistryWritebackStore{

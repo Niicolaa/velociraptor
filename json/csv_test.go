@@ -2,6 +2,7 @@ package json_test
 
 import (
 	"bytes"
+	stdjson "encoding/json"
 	"fmt"
 	"testing"
 
@@ -17,6 +18,50 @@ import (
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
 )
+
+// An empty object with a non-nil (but empty) extra_data Dict used to
+// serialize to a bare "}" which is not valid JSON. It should round
+// trip as "{}".
+func TestConvertJSONLEmptyObject(t *testing.T) {
+	json_in := make(chan []byte, 1)
+	json_in <- []byte("{}\n")
+	close(json_in)
+
+	out := &bytes.Buffer{}
+	json.ConvertJSONL(json_in, out, nil, ordereddict.NewDict())
+
+	assert.Equal(t, "{}\n", out.String())
+
+	var decoded map[string]interface{}
+	err := stdjson.Unmarshal(bytes.TrimSpace(out.Bytes()), &decoded)
+	assert.NoError(t, err)
+}
+
+func convertJSONL(in string, extra_data *ordereddict.Dict) string {
+	json_in := make(chan []byte, 1)
+	json_in <- []byte(in)
+	close(json_in)
+
+	out := &bytes.Buffer{}
+	json.ConvertJSONL(json_in, out, nil, extra_data)
+	return out.String()
+}
+
+func TestConvertJSONLExtraData(t *testing.T) {
+	extra := ordereddict.NewDict().
+		Set("FlowId", "F.123").
+		Set("Count", 2)
+
+	result := ordereddict.NewDict().
+		Set("Simple", convertJSONL("{\"foo\":1}\n", extra)).
+		Set("Empty Object", convertJSONL("{}\n", extra)).
+		Set("Empty Object With Spaces", convertJSONL("{ }\n", extra)).
+
+		// Lines that are not objects are dropped.
+		Set("Array", convertJSONL("[\"foo\",\"bar\"]\n", extra)).
+		Set("Malformed", convertJSONL("}\n", extra))
+	goldie.Assert(t, "TestConvertJSONLExtraData", json.MustMarshalIndent(result))
+}
 
 type CSVUtilsTestSuite struct {
 	test_utils.TestSuite
@@ -59,13 +104,13 @@ func (self *CSVUtilsTestSuite) TestCSVUtils() {
 	json.ConvertJSONL(json_chan, json_buffer, csv_buffer,
 		ordereddict.NewDict().
 			Set("ClientId", "C.123").
-			Set("HuntId", "H.123"))
+			Set("HuntId", "H.123").
+			Set("NotFormula", "=1+1"))
 
 	golden := fmt.Sprintf("JSONL:\n------\n%v\nCSV:\n------\n%v\n",
 		json_buffer.String(), csv_buffer.String())
 
 	goldie.Assert(self.T(), "TestCSVUtils", []byte(golden))
-
 }
 
 func TestCSVUtils(t *testing.T) {

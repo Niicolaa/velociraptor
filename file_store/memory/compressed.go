@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -32,8 +33,13 @@ func (self *CompressedMemoryReader) readPartial(buf []byte) (int, error) {
 		return 0, io.EOF
 	}
 
+	uncompressed_length := chunk.UncompressedLength
+	if uncompressed_length > constants.MAX_MEMORY {
+		uncompressed_length = constants.MAX_MEMORY
+	}
+
 	uncompressed, err := utils.UncompressWithLimit(
-		context.Background(), compressed, chunk.UncompressedLength)
+		context.Background(), compressed, uncompressed_length)
 	if err != nil {
 		return 0, io.EOF
 	}
@@ -60,7 +66,7 @@ func (self *CompressedMemoryReader) Read(buf []byte) (n int, err error) {
 
 	offset := 0
 	for {
-		if offset >= len(buf) {
+		if offset >= len(buf) || offset < 0 {
 			break
 		}
 
@@ -73,7 +79,7 @@ func (self *CompressedMemoryReader) Read(buf []byte) (n int, err error) {
 		self.offset += int64(n)
 	}
 
-	if offset == 0 {
+	if offset <= 0 {
 		return 0, io.EOF
 	}
 

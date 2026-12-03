@@ -29,6 +29,9 @@ import (
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
+
+	// For info plugin
+	_ "www.velocidex.com/golang/velociraptor/vql/tools"
 )
 
 var (
@@ -243,7 +246,7 @@ func (self *GeneralAPITest) TestVFSGetBuffer() {
 	_, err = client.VFSGetBuffer(self.Ctx, message)
 	assert.Error(self.T(), err)
 	assert.Contains(self.T(), err.Error(),
-		"PermissionDenied desc = User is not allowed to view the VFS")
+		"PermissionDenied desc = User is not allowed to access")
 
 	// Give permission and try again.
 	err = services.GrantUserToOrg(self.Ctx,

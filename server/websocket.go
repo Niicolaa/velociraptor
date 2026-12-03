@@ -149,7 +149,7 @@ func ws_receive_client_messages(
 			}
 
 			// We need to indicate to the client to start the
-			// enrolment process. Since the client can not read
+			// enrollment process. Since the client can not read
 			// anything from us (because we can not encrypt for
 			// it), we indicate this by providing it with an HTTP
 			// error code.
@@ -294,19 +294,14 @@ func ws_send_client_messages(
 			return send_error(ws, err, http.StatusServiceUnavailable)
 		}
 
-		// If client is not known, make it enrol. This can happen for
+		// If client is not known, make it enroll. This can happen for
 		// example, when the client was just deleted, but we still
 		// have ciphers cached to it - the client is not known but we
 		// can still verify the comms as authenticated. NOTE: this
 		// check should be very quick since it is just a lookup in the
 		// client info manager's LRU.
 		source := message_info.Source
-		client_info_manager, err := services.GetClientInfoManager(org_config_obj)
-		if err != nil {
-			return send_error(ws, err, http.StatusServiceUnavailable)
-		}
-
-		_, err = client_info_manager.Get(ctx, source)
+		_, err = services.GetClientInfoItem(ctx, org_config_obj, source, services.CheckForPresence)
 		if err != nil {
 			journal, err := services.GetJournal(org_config_obj)
 			if err != nil {
@@ -318,7 +313,8 @@ func ws_send_client_messages(
 				[]*ordereddict.Dict{
 					ordereddict.NewDict().
 						Set("ClientId", source)},
-				artifacts.ENROLLMENT_QUEUE)
+				artifacts.ENROLLMENT_QUEUE.
+					WithSuperUser().WithFrom(source))
 			if err != nil {
 				return send_error(ws, err, http.StatusServiceUnavailable)
 			}
@@ -343,8 +339,10 @@ func ws_send_client_messages(
 					Set("ClientId", source).
 					Set("RemoteAddr", message_info.RemoteAddr).
 					Set("UserAgent", req.UserAgent())
-				journal.PushRowsToArtifactAsync(ctx, org_config_obj,
-					info, artifacts.CLIENT_CONFLICT)
+				journal.PushRowsToArtifactAsync(
+					ctx, org_config_obj, info,
+					artifacts.CLIENT_CONFLICT.
+						WithSuperUser().WithFrom(source))
 			}
 			return send_error(ws, conflictError, http.StatusConflict)
 		}
@@ -359,7 +357,7 @@ func ws_send_client_messages(
 			defer ws.Close()
 
 			for {
-				deadline := utils.Now().Add(http_comms.PongPeriod(config_obj))
+				deadline := utils.Now().Add(http_comms.PongPeriod(org_config_obj))
 				_, _, err = ws.NextReaderWithDeadline(deadline)
 				if err != nil {
 					return

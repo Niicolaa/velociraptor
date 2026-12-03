@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Velocidex/yaml/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -24,6 +23,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/third_party/zip"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 var (
@@ -341,7 +341,7 @@ func (self *CollectorTestSuite) TestCollectorPlain() {
 		rc, err := f.Open()
 		assert.NoError(t, err)
 
-		data, err := ioutil.ReadAll(rc)
+		data, err := io.ReadAll(rc)
 		assert.NoError(t, err)
 
 		// Make sure the data from the artifact contains the following

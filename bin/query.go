@@ -26,14 +26,12 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
+	kingpin "github.com/alecthomas/kingpin/v2"
 	errors "github.com/go-errors/errors"
-	kingpin "gopkg.in/alecthomas/kingpin.v2"
-	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/executor/throttler"
 	"www.velocidex.com/golang/velociraptor/file_store/csv"
-	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
 	logging "www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/reporting"
@@ -63,6 +61,10 @@ var (
 	query_command_collect_cpu_limit = query.Flag(
 		"cpu_limit", "A number between 0 to 100 representing maximum CPU utilization.").
 		Default("0").Float64()
+
+	query_command_minion_mode = query.Flag(
+		"minion_mode", "Run the query in minion mode: Some functions will delegate to the API but most will run locally").
+		Bool()
 
 	format = query.Flag("format", "Output format to use (text,json,csv,jsonl).").
 		Default("json").Enum("text", "json", "csv", "jsonl")
@@ -154,109 +156,6 @@ func outputCSV(ctx context.Context,
 	return nil
 }
 
-func doRemoteQuery(
-	config_obj *config_proto.Config, format string, org_id string,
-	queries []string, env *ordereddict.Dict) error {
-
-	logging.DisableLogging()
-
-	ctx, cancel := install_sig_handler()
-	defer cancel()
-
-	// Make a remote query using the API - we better have user API
-	// credentials in the config file.
-	client, closer, err := grpc_client.Factory.GetAPIClient(
-		ctx, grpc_client.API_User, config_obj)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closer() }()
-
-	logger := logging.GetLogger(config_obj, &logging.ToolComponent)
-
-	request := &actions_proto.VQLCollectorArgs{
-		OrgId:    org_id,
-		MaxRow:   1000,
-		MaxWait:  1,
-		CpuLimit: float32(*query_command_collect_cpu_limit),
-		Timeout:  uint64(*query_command_collect_timeout),
-	}
-
-	if env != nil {
-		for _, i := range env.Items() {
-			request.Env = append(request.Env, &actions_proto.VQLEnv{
-				Key: i.Key, Value: utils.ToString(i.Value)})
-		}
-	}
-
-	for _, query := range queries {
-		request.Query = append(request.Query,
-			&actions_proto.VQLRequest{VQL: query})
-	}
-	stream, err := client.Query(context.Background(), request)
-	if err != nil {
-		return err
-	}
-
-	for {
-		response, err := stream.Recv()
-		if response == nil && err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-
-		if response.Log != "" {
-			logger.Info("%s", response.Log)
-			continue
-		}
-
-		json_response := response.Response
-		if json_response == "" {
-			json_response = response.JSONLResponse
-		}
-
-		rows, err := utils.ParseJsonToDicts([]byte(json_response))
-		if err != nil {
-			return err
-		}
-
-		switch format {
-		case "text":
-			vfilter_rows := make([]vfilter.Row, 0, len(rows))
-			for _, row := range rows {
-				vfilter_rows = append(vfilter_rows, row)
-			}
-
-			scope := vql_subsystem.MakeScope()
-			table := reporting.OutputRowsToTable(scope, vfilter_rows, os.Stdout)
-			table.Render()
-
-		case "json":
-			fmt.Println(string(json.MustMarshalIndent(rows)))
-
-		case "jsonl":
-			for _, row := range rows {
-				fmt.Println(json.MustMarshalString(row))
-			}
-
-		case "csv":
-			scope := vql_subsystem.MakeScope()
-
-			csv_writer := csv.GetCSVAppender(config_obj,
-				scope, &StdoutWrapper{os.Stdout},
-				csv.WriteHeaders, json.DefaultEncOpts())
-			defer csv_writer.Close()
-
-			for _, row := range rows {
-				csv_writer.Write(row)
-			}
-		}
-	}
-	return nil
-}
-
 func doQuery() error {
 	logging.DisableLogging()
 
@@ -273,8 +172,16 @@ func doQuery() error {
 		config_obj.Services.Label = true
 	}
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
+
+	// Enable minion VQL mode if needed
+	if *query_command_minion_mode {
+		err = installMinionMode(ctx, config_obj)
+		if err != nil {
+			return err
+		}
+	}
 
 	sm, err := startup.StartToolServices(ctx, config_obj)
 	if err != nil {

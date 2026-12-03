@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/acls"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
@@ -34,11 +35,17 @@ import (
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
+	"www.velocidex.com/golang/velociraptor/vql/orgs"
 	"www.velocidex.com/golang/velociraptor/vql/tools/collector"
 	vql_utils "www.velocidex.com/golang/velociraptor/vql/utils"
 	"www.velocidex.com/golang/vfilter/arg_parser"
 
 	"www.velocidex.com/golang/vfilter"
+)
+
+var (
+	// Set for tests only
+	AllowHuntsOnServer = false
 )
 
 type ScheduleHuntFunctionArg struct {
@@ -108,18 +115,9 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
-	// Only the org admin is allowed to launch on multiple orgs.
-	if len(arg.OrgIds) > 0 {
-		err := vql_subsystem.CheckAccess(scope, acls.ORG_ADMIN)
-		if err != nil {
-			scope.Log("hunt: %v", err)
-			return vfilter.Null{}
-		}
-
-	} else {
-		// Schedule on the current org
-		arg.OrgIds = append(arg.OrgIds, utils.NormalizedOrgId(config_obj.OrgId))
-	}
+	// Schedule on the current org and other orgs
+	arg.OrgIds = append(arg.OrgIds, utils.NormalizedOrgId(config_obj.OrgId))
+	arg.OrgIds = utils.Uniquify(arg.OrgIds)
 
 	repository, err := vql_utils.GetRepository(scope)
 	if err != nil {
@@ -130,7 +128,6 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 	principal := vql_subsystem.GetPrincipal(scope)
 	request := &flows_proto.ArtifactCollectorArgs{
 		Creator:        principal,
-		Artifacts:      arg.Artifacts,
 		OpsPerSecond:   float32(arg.OpsPerSecond),
 		CpuLimit:       float32(arg.CpuLimit),
 		IopsLimit:      float32(arg.IopsLimit),
@@ -139,8 +136,8 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		MaxUploadBytes: arg.MaxBytes,
 	}
 
-	err = collector.AddSpecProtobuf(ctx, config_obj, repository, scope,
-		arg.Spec, request)
+	request.Specs, request.Artifacts, err = collector.AddSpecProtobuf(
+		ctx, config_obj, repository, scope, arg.Spec, arg.Artifacts)
 	if err != nil {
 		scope.Log("hunt: %v", err)
 		return vfilter.Null{}
@@ -228,14 +225,25 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 	}
 
 	var orgs_we_scheduled []string
-
-	var new_hunt *api_proto.Hunt
+	var res_hunt vfilter.Any
 
 	// Schedule the hunt on all the relevant orgs.
 	for _, org_id := range arg.OrgIds {
 		org_config_obj, err := org_manager.GetOrgConfig(org_id)
 		if err != nil {
 			scope.Log("hunt: %v", err)
+			continue
+		}
+
+		// Handle redirected orgs
+		if org_config_obj.OrgRedirected {
+			args.Delete("org_id")
+			res := orgs.RedirectFunctionToOrg(
+				ctx, org_config_obj, scope,
+				org_id, self, args)
+			if res_hunt == nil {
+				res_hunt = res
+			}
 			continue
 		}
 
@@ -263,7 +271,9 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 			org_hunt_request.OrgIds = arg.OrgIds
 		}
 
-		new_hunt, err = hunt_dispatcher.CreateHunt(
+		// It is possible that the hunt can not be scheduled on this
+		// org because the artifacts do not exist there. Just skip it.
+		new_hunt, err := hunt_dispatcher.CreateHunt(
 			ctx, org_config_obj, acl_manager, org_hunt_request)
 		if err != nil {
 			scope.Log("hunt: %v", err)
@@ -275,26 +285,30 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		// The first hunt will create an Id then subsequent hunts will
 		// reuse same ID.
 		hunt_request.HuntId = new_hunt.HuntId
+
+		if res_hunt == nil {
+			res_hunt = new_hunt
+		}
 	}
 
-	if new_hunt == nil {
+	if len(orgs_we_scheduled) == 0 {
 		return vfilter.Null{}
 	}
 
 	err = services.LogAudit(ctx,
 		config_obj, principal, "CreateHunt",
 		ordereddict.NewDict().
-			Set("hunt_id", new_hunt.HuntId).
+			Set("hunt_id", hunt_request.HuntId).
 			Set("details", vfilter.RowToDict(ctx, scope, arg)).
 			Set("orgs", orgs_we_scheduled))
 	if err != nil {
 		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
-		logger.Error("<red>CreateHunt</> %v %v", principal, new_hunt.HuntId)
+		logger.Error("<red>CreateHunt</> %v %v", principal, hunt_request.HuntId)
 	}
 
 	return ordereddict.NewDict().
-		Set("HuntId", new_hunt.HuntId).
-		Set("Request", new_hunt)
+		Set("HuntId", hunt_request.HuntId).
+		Set("Request", res_hunt)
 }
 
 func (self ScheduleHuntFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
@@ -350,6 +364,14 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
+	if !AllowHuntsOnServer &&
+		arg.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		scope.Log("hunt_add: The server can not participate in a hunt")
+		return vfilter.Null{}
+	}
+
+	principal := vql_subsystem.GetPrincipal(scope)
+
 	// Relaunch the collection.
 	if arg.Relaunch {
 		hunt_dispatcher, err := services.GetHuntDispatcher(config_obj)
@@ -357,7 +379,10 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 			return vfilter.Null{}
 		}
 
-		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx, arg.HuntId)
+		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx,
+			// Get the full request as we will launch it below.
+			services.GetHuntOptions{Request: true},
+			arg.HuntId)
 		if !pres || hunt_obj == nil ||
 			hunt_obj.StartRequest == nil ||
 			hunt_obj.StartRequest.CompiledCollectorArgs == nil {
@@ -373,14 +398,16 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 		// Launch the collection against a client. We assume it is
 		// already compiled because hunts always pre-compile their
 		// artifacts.
-		request := proto.Clone(hunt_obj.StartRequest).(*flows_proto.ArtifactCollectorArgs)
+		request := proto.Clone(
+			hunt_obj.StartRequest).(*flows_proto.ArtifactCollectorArgs)
 		request.ClientId = arg.ClientId
 
 		// Generate a new flow id for each request
 		request.FlowId = ""
 
 		arg.FlowId, err = launcher.WriteArtifactCollectionRecord(
-			ctx, config_obj, request, hunt_obj.StartRequest.CompiledCollectorArgs,
+			ctx, config_obj, request,
+			hunt_obj.StartRequest.CompiledCollectorArgs,
 			func(task *crypto_proto.VeloMessage) {
 				client_manager, err := services.GetClientInfoManager(config_obj)
 				if err != nil {
@@ -424,7 +451,8 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 						FlowId:   arg.FlowId,
 					},
 				})},
-			artifacts.HUNT_MODIFICATIONS)
+			artifacts.HUNT_MODIFICATIONS.
+				WithSuperUser().WithFrom(principal))
 
 	} else {
 		err = journal.PushRowsToArtifact(ctx, config_obj,
@@ -432,7 +460,8 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 				Set("HuntId", arg.HuntId).
 				Set("ClientId", arg.ClientId).
 				Set("Override", true)},
-			artifacts.HUNT_PARTICIPATION)
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom(principal))
 	}
 
 	if err != nil {

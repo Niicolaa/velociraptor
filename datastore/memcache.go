@@ -15,9 +15,11 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 )
 
 var (
@@ -284,6 +286,7 @@ func NewDirectoryLRUCache(
 		result.Cache.Close()
 	}()
 
+	result.Cache.SetTTL(time.Hour)
 	result.Cache.SetCacheSizeLimit(max_size)
 	return result
 }
@@ -491,6 +494,15 @@ func (self *MemcacheDatastore) SetData(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, data []byte) (err error) {
 
+	max_size := uint64(constants.MAX_DATASTORE_OBJECTS)
+	if config_obj.Datastore.MaxObjectSize > 0 {
+		max_size = config_obj.Datastore.MaxObjectSize
+	}
+
+	if uint64(len(data)) > max_size {
+		return utils.Wrap(utils.MemoryError, "Datastore object exceeded")
+	}
+
 	err = self.data_cache.Set(
 		AsDatastoreFilename(self, config_obj, urn), &BulkData{
 			data: data,
@@ -512,6 +524,35 @@ func (self *MemcacheDatastore) SetData(
 		md.Set(urn)
 	}
 	return err
+}
+
+func (self *MemcacheDatastore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+
+	filename := AsDatastoreFilename(self, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	bulk_data_any, err := self.data_cache.Get(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO ensure caches are map[string][]byte)
+	bulk_data, ok := bulk_data_any.(*BulkData)
+	if !ok {
+		return nil, internalError
+	}
+
+	return &vtesting.MockFileInfo{
+		Name_:     urn.Base(),
+		PathSpec_: urn.AsFilestorePath(),
+		FullPath_: filename,
+		Mode_:     0664,
+		Size_:     int64(len(bulk_data.data)),
+	}, nil
 }
 
 func (self *MemcacheDatastore) DeleteSubjectWithCompletion(

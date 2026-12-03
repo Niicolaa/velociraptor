@@ -26,5 +26,5 @@ type ServerArtifactRunner interface {
 		collection_context *flows_proto.ArtifactCollectorContext) error
 
 	// Cancel the current running collection if possible.
-	Cancel(ctx context.Context, session_id, principal string)
+	Cancel(ctx context.Context, session_id, principal string) error
 }

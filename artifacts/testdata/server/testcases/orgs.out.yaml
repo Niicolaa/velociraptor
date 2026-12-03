@@ -87,7 +87,6 @@ Output: [
    ]
   },
   "effective_policy": {
-   "any_query": true,
    "read_results": true,
    "label_clients": true,
    "collect_client": true,
@@ -126,7 +125,6 @@ Output: [
    ]
   },
   "effective_policy": {
-   "any_query": true,
    "read_results": true,
    "label_clients": true,
    "collect_client": true,
@@ -229,7 +227,6 @@ Output: [
    ]
   },
   "effective_policy": {
-   "any_query": true,
    "read_results": true,
    "label_clients": true,
    "collect_client": true,
@@ -293,7 +290,6 @@ Output: [
    ]
   },
   "effective_policy": {
-   "any_query": true,
    "read_results": true,
    "label_clients": true,
    "collect_client": true,
@@ -382,6 +378,17 @@ Output: []
 Query: LET _ <= org_create(name="MySecondOrg", org_id="ORGID2")
 Output: []
 
+# Try to switch to the new org.
+Query: SELECT * FROM query(query={ SELECT * FROM query(query={ SELECT config.nonce FROM scope() }, org_id="ORGID2") }, runas="ReaderUser")
+Output: []
+
+Query: SELECT * FROM test_read_logs() WHERE Log =~ "User ReaderUser does not have access to org ORGID2" AND NOT Log =~ "SELECT"
+Output: [
+ {
+  "Log": "Velociraptor: ERROR:query: User ReaderUser does not have access to org ORGID2: PermissionDenied\n"
+ }
+]
+
 # Give OrgUser a reader role in that org.
 Query: LET _ <= user_grant(user="OrgUser", roles="reader", orgs=["ORGID2"])
 Output: []
@@ -405,7 +412,6 @@ Output: [
    ]
   },
   "effective_policy": {
-   "any_query": true,
    "read_results": true,
    "label_clients": true,
    "collect_client": true,
@@ -636,6 +642,55 @@ Output: [
   "artifacts": [
    "Admin.Client.Remove"
   ]
+ }
+]
+
+# Give OrgUser a reader role in root org.
+Query: LET _ <= user_grant(user="OrgUser", roles="reader", orgs=["root"])
+Output: []
+
+# An administrator on ORGID can not impersonate an administrator in
+# another org
+Query: SELECT * FROM query(query={
+   SELECT * FROM query(query={
+      SELECT whoami(), org().id FROM scope()
+  }, runas="OrgAdmin", org_id="root")
+}, runas="OrgUser", org_id="ORGID")
+
+Output: []
+
+Query: SELECT * FROM test_read_logs() WHERE Log =~ "PermissionDenied" AND NOT Log =~ "SELECT"
+Output: [
+ {
+  "Log": "Velociraptor: ERROR:query: User OrgUser (ORGID) impersonation to OrgAdmin (root): PermissionDenied\n"
+ }
+]
+
+# But they can impersonate a user in the org in which they are admins
+Query: SELECT * FROM query(query={
+   SELECT * FROM query(query={
+      SELECT whoami(), org().id FROM scope()
+  }, runas="ReaderUser", org_id="ORGID")
+}, runas="OrgUser", org_id="ORGID")
+
+Output: [
+ {
+  "whoami()": "ReaderUser",
+  "org().id": "ORGID"
+ }
+]
+
+# And they can also run a query on an org with their lower priv/
+Query: SELECT * FROM query(query={
+   SELECT * FROM query(query={
+      SELECT whoami(), org().id FROM scope()
+  }, runas="OrgUser", org_id="root")
+}, runas="OrgUser", org_id="ORGID")
+
+Output: [
+ {
+  "whoami()": "OrgUser",
+  "org().id": "root"
  }
 ]
 

@@ -60,7 +60,7 @@ func (self ScannerPlugin) Call(
 
 		for _, filename := range arg.Filenames {
 			func() {
-				fd, err := maybeOpenGzip(scope, arg.Accessor, filename)
+				fd, err := self.maybeOpenGzip(scope, arg.Accessor, filename)
 				if err != nil {
 					scope.Log("parse_lines: %v", err)
 					return
@@ -215,7 +215,10 @@ func (self *fileManager) Start() {
 				}
 			}
 			self.AddFiles(files, DUMP_FILES)
-			utils.SleepWithCtx(self.ctx, sleep_time)
+
+			if !utils.SleepWithCtx(self.ctx, sleep_time) {
+				return
+			}
 		}
 	}()
 }
@@ -287,6 +290,13 @@ func (self WatchSyslogPlugin) Call(
 			return
 		}
 
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("watch_syslog: %v", err)
+			return
+		}
+
 		config_obj := &config_proto.Config{Client: client_config_obj}
 		manager := newFileManager(ctx, scope, config_obj,
 			arg.Accessor, arg.Query)
@@ -321,15 +331,17 @@ func (self WatchSyslogPlugin) Call(
 
 func (self WatchSyslogPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_syslog",
-		Doc:      "Watch a syslog file and stream events from it. ",
-		ArgType:  type_map.AddType(scope, &WatchSyslogPluginArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
-		Version:  2,
+		Name:    "watch_syslog",
+		Doc:     "Watch a syslog file and stream events from it. ",
+		ArgType: type_map.AddType(scope, &WatchSyslogPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
+		Version: 2,
 	}
 }
 
-func maybeOpenGzip(scope vfilter.Scope,
+func (self ScannerPlugin) maybeOpenGzip(scope vfilter.Scope,
 	accessor_name string,
 	filename *accessors.OSPath) (io.ReadCloser, error) {
 	accessor, err := accessors.GetAccessor(accessor_name, scope)

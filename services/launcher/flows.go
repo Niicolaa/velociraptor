@@ -36,6 +36,7 @@ func (self *Launcher) GetFlows(
 	config_obj *config_proto.Config,
 	client_id string,
 	options result_sets.ResultSetOptions,
+	flow_options services.GetFlowOptions,
 	offset, length int64) (*api_proto.ApiFlowResponse, error) {
 
 	result := &api_proto.ApiFlowResponse{}
@@ -59,7 +60,7 @@ func (self *Launcher) GetFlows(
 	for _, flow_summary := range flow_summaries {
 		collection_context, err := self.Storage().
 			LoadCollectionContext(ctx, config_obj,
-				client_id, flow_summary.FlowId)
+				client_id, flow_summary.FlowId, flow_options)
 		if err == nil {
 			// Remove certain fields that are not necessary.
 			if collection_context.Request != nil {
@@ -86,7 +87,7 @@ func (self *Launcher) GetFlowDetails(
 	}
 
 	collection_context, err := self.Storage().LoadCollectionContext(
-		ctx, config_obj, client_id, flow_id)
+		ctx, config_obj, client_id, flow_id, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -140,14 +141,19 @@ func (self *Launcher) CancelFlow(
 			return nil, err
 		}
 
-		server_artifacts_service.Cancel(ctx, flow_id, username)
+		err = server_artifacts_service.Cancel(ctx, flow_id, username)
 		return &api_proto.StartFlowResponse{
 			FlowId: flow_id,
-		}, nil
+		}, err
 	}
 
 	collection_context, err := self.Storage().LoadCollectionContext(
-		ctx, config_obj, client_id, flow_id)
+		ctx, config_obj, client_id, flow_id,
+		services.GetFlowOptions{
+			// Need to send a cancel message for all the child flows.
+			Request: true,
+		})
+
 	if err == nil {
 		switch collection_context.State {
 		case flows_proto.ArtifactCollectorContext_RUNNING,
@@ -171,7 +177,12 @@ func (self *Launcher) CancelFlow(
 		}
 
 		err := self.Storage().WriteFlow(
-			ctx, config_obj, collection_context, utils.BackgroundWriter)
+			ctx, config_obj, collection_context,
+			services.GetFlowOptions{
+				// Do not update the request - we did not modify it.
+				Request: false,
+			},
+			utils.BackgroundWriter)
 		if err != nil {
 			return nil, err
 		}
@@ -210,14 +221,25 @@ func (self *Launcher) CancelFlow(
 		cancel_msg.Principal = username
 	}
 
-	err = client_manager.QueueMessageForClient(ctx, client_id,
-		&crypto_proto.VeloMessage{
-			Urgent:    true,
-			Cancel:    cancel_msg,
-			SessionId: flow_id,
-		}, services.NOTIFY_CLIENT, nil)
-	if err != nil {
-		return nil, err
+	// Gather all the flows to cancel - including any child flows.
+	flows := map[string]bool{flow_id: true}
+	if collection_context != nil {
+		flows[collection_context.Request.FlowId] = true
+		for _, previous := range collection_context.PreviousFlows {
+			if previous.Request == nil || previous.Request.FlowId == "" {
+				continue
+			}
+			flows[previous.Request.FlowId] = true
+		}
+	}
+
+	for flow_id := range flows {
+		_ = client_manager.QueueMessageForClient(ctx, client_id,
+			&crypto_proto.VeloMessage{
+				Urgent:    true,
+				Cancel:    cancel_msg,
+				SessionId: flow_id,
+			}, services.NOTIFY_CLIENT, nil)
 	}
 
 	return &api_proto.StartFlowResponse{
@@ -225,7 +247,7 @@ func (self *Launcher) CancelFlow(
 	}, nil
 }
 
-// The collection_context contains high level stats that summarise the
+// The collection_context contains high level stats that summarize the
 // collection. We derive this information from the specific results of
 // each query.
 func UpdateFlowStats(collection_context *flows_proto.ArtifactCollectorContext) {

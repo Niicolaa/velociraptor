@@ -53,6 +53,7 @@ import (
 )
 
 const (
+	// Snapshots shall be synchronous - used by Store.SaveSnapshot()
 	SYNC_UPDATE = true
 )
 
@@ -66,12 +67,26 @@ var (
 )
 
 type Store struct {
-	mu   sync.Mutex
-	data map[string][]byte
+	mu         sync.Mutex
+	data       map[string]*clientRecord
+	config_obj *config_proto.Config
 
 	uuid int64
 
 	dirty bool
+}
+
+func (self *Store) SetDirty() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	self._SetDirty()
+}
+
+func (self *Store) _SetDirty() {
+	self.dirty = true
+	clientInfoDirty.WithLabelValues(self.config_obj.OrgId).Set(1.0)
+
+	self.dirty = true
 }
 
 func (self *Store) Keys() []string {
@@ -90,50 +105,45 @@ func (self *Store) Remove(
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	self.dirty = true
-	clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(1.0)
+	self._SetDirty()
 	delete(self.data, client_id)
 }
 
+// Modifies a client record atomically. If the client record does not
+// exist, create it.
 func (self *Store) Modify(
 	ctx context.Context, config_obj *config_proto.Config, client_id string,
 	modifier func(client_info *services.ClientInfo) (
 		*services.ClientInfo, error)) error {
 
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
-	client_info, _ := self._GetRecord(client_id)
-	var record *services.ClientInfo
-
-	if client_info != nil {
-		record = &services.ClientInfo{ClientInfo: client_info}
-	}
-
-	// If the record was not changed just ignore it.
-	new_record, err := modifier(record)
-	if err != nil {
+	// The server record can not be modified anyway so just use a
+	// temporary record.
+	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		_, err := modifier(&services.ClientInfo{
+			ClientInfo: &actions_proto.ClientInfo{
+				ClientId: constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+			},
+		})
 		return err
 	}
 
-	// Callback can indicate no change is needed by returning a nil
-	// for client_info.
-	if new_record == nil {
-		return nil
+	self.mu.Lock()
+	record, pres := self.data[client_id]
+	self.mu.Unlock()
+
+	// Send a nil into the callback to indicate the record is not
+	// found, but do not store anything.
+	if !pres {
+		record = self.newClientRecord(nil)
+		return record.Modify(client_id, modifier)
 	}
 
 	// Write the modified record to the LRU
-	return self._SetRecord(config_obj, new_record.ClientInfo)
+	return record.Modify(client_id, modifier)
 }
 
 func (self *Store) GetRecord(client_id string) (*actions_proto.ClientInfo, error) {
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
-	return self._GetRecord(client_id)
-}
-
-func (self *Store) _GetRecord(client_id string) (*actions_proto.ClientInfo, error) {
+	// Not a real record - represents the server so we never store it.
 	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 		return &actions_proto.ClientInfo{
 			ClientId: client_id,
@@ -142,45 +152,36 @@ func (self *Store) _GetRecord(client_id string) (*actions_proto.ClientInfo, erro
 		}, nil
 	}
 
-	serialized, pres := self.data[client_id]
+	self.mu.Lock()
+	record, pres := self.data[client_id]
+	self.mu.Unlock()
 	if !pres {
 		return nil, utils.NotFoundError
 	}
 
-	client_info := &actions_proto.ClientInfo{}
-	err := proto.Unmarshal(serialized, client_info)
+	res, err := record.GetRecord()
 	if err != nil {
 		return nil, err
 	}
 
-	// Ensure the client id is populated in the provided record.
-	if client_info.ClientId == "" {
-		client_info.ClientId = client_id
+	if res == nil {
+		return nil, utils.NotFoundError
 	}
 
-	return client_info, nil
+	return res, nil
 }
 
 func (self *Store) SetRecord(
 	config_obj *config_proto.Config,
 	record *actions_proto.ClientInfo) error {
+
+	copy := proto.Clone(record).(*actions_proto.ClientInfo)
+
 	self.mu.Lock()
-	defer self.mu.Unlock()
+	self.data[record.ClientId] = self.newClientRecord(copy)
+	self._SetDirty()
+	self.mu.Unlock()
 
-	return self._SetRecord(config_obj, record)
-}
-
-func (self *Store) _SetRecord(
-	config_obj *config_proto.Config,
-	record *actions_proto.ClientInfo) error {
-	serialized, err := proto.Marshal(record)
-	if err != nil {
-		return err
-	}
-
-	self.data[record.ClientId] = serialized
-	self.dirty = true
-	clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(1.0)
 	return nil
 }
 
@@ -209,7 +210,7 @@ func (self *Store) LoadFromSnapshot(
 
 	now := time.Now()
 
-	self.data = make(map[string][]byte)
+	self.data = make(map[string]*clientRecord)
 	self.dirty = false
 	clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(0.0)
 
@@ -232,7 +233,7 @@ func (self *Store) LoadFromSnapshot(
 			continue
 		}
 
-		self.data[client_id] = record
+		self.data[client_id] = self.newClientSerializedRecord(record)
 	}
 
 	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
@@ -251,7 +252,31 @@ func (self *Store) SaveSnapshot(
 		return nil
 	}
 
+	// Not critical - wait for a slot.
+	closer, err := services.GetHousekeepSlot(ctx, config_obj)
+	if err != nil {
+		return err
+	}
+	defer closer()
+
+	write_legacy_records := true
+	if config_obj.Frontend != nil &&
+		config_obj.Frontend.Resources != nil &&
+		config_obj.Frontend.Resources.ClientInfoSkipWritingLegacyRecords {
+		write_legacy_records = false
+	}
+
 	now := time.Now()
+
+	// Take an in memory snapshot of all the client records to
+	// minimize the time under lock.
+	type snapshot_record struct {
+		record    *clientRecord
+		client_id string
+	}
+
+	// Store the snapshot in memory first to avoid long locks.
+	var snapshot []snapshot_record
 
 	// Critical Section....
 	self.mu.Lock()
@@ -262,29 +287,66 @@ func (self *Store) SaveSnapshot(
 		return nil
 	}
 
+	for client_id, client_record := range self.data {
+		snapshot = append(snapshot, snapshot_record{
+			record:    client_record,
+			client_id: client_id,
+		})
+	}
+
+	self.dirty = false
+	clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(0)
+	self.mu.Unlock()
+
 	// Take a copy of the snapshot to ensure we don't block under lock.
 
 	// Write to memory buffer first then flush to disk in one
 	// operation to reduce IO overheads.
 	buffer := new(bytes.Buffer)
 
-	for client_id, serialized := range self.data {
-		// Use fmt to encode very quickly
-		line := fmt.Sprintf("{\"client_id\":%q,\"info\":%q}\n",
-			client_id, hex.EncodeToString(serialized))
-		buffer.Write([]byte(line))
+	db, err := datastore.GetDB(config_obj)
+	if err != nil {
+		return err
 	}
 
-	self.dirty = false
-	clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(0)
+	for _, snapshot_record := range snapshot {
+		// An empty placeholder record - do not flush to the index.
+		if snapshot_record.record.GetSerialized() == nil {
+			continue
+		}
+
+		// Use fmt to encode very quickly
+		line := fmt.Sprintf("{\"client_id\":%q,\"info\":%q}\n",
+			snapshot_record.client_id,
+			hex.EncodeToString(snapshot_record.record.GetSerialized()))
+		buffer.Write([]byte(line))
+
+		// Also write the legacy records anyway. This helps to recover
+		// when the index is lost. Is it worth it? Not sure - so we
+		// allow to tune it out.
+		if write_legacy_records &&
+			snapshot_record.record.IsDirty() {
+
+			services.ChargeHouseKeepingOp(ctx, config_obj)
+
+			client_path_manager := paths.NewClientPathManager(
+				snapshot_record.client_id)
+
+			record, err := snapshot_record.record.GetRecord()
+			if err == nil {
+				// Best effort writing.
+				_ = db.SetSubjectWithCompletion(self.config_obj,
+					client_path_manager.Path(), record,
+					utils.BackgroundWriter)
+			}
+		}
+
+	}
 
 	// Total number of records we flush to disk.
-	record_count := uint64(len(self.data))
+	record_count := uint64(len(snapshot))
 
-	// Release the lock here as we don't need it for the rest.
-	self.mu.Unlock()
-
-	completion := func() {
+	final_completion := func() {
 		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 		journal, err := services.GetJournal(config_obj)
 		if err == nil {
@@ -293,12 +355,15 @@ func (self *Store) SaveSnapshot(
 			journal.PushRowsToArtifactAsync(ctx, config_obj,
 				ordereddict.NewDict().
 					Set("From", self.uuid),
-				artifacts.CLIENT_INFO_SNAPSHOT_READY)
+				artifacts.CLIENT_INFO_SNAPSHOT_READY.
+					WithSuperUser().WithFrom("ClientInfoManager.Store"))
 		}
 
 		logger.Info("<green>ClientInfo Manager</> Written snapshot for org %v in %v (%v records)",
 			services.GetOrgName(config_obj), time.Since(now), record_count)
 	}
+
+	completion := final_completion
 
 	// The final write must be synchronous because we need to
 	// guarantee it hits the disk
@@ -353,6 +418,9 @@ func (self *Store) LoadSnapshotFromLegacyData(
 	count := 0
 	for _, child := range children {
 
+		// Go slow here
+		services.ChargeHouseKeepingOp(ctx, config_obj)
+
 		// On a slow filesystem this can be very slow so we need to be
 		// able to interrupt it.
 		select {
@@ -371,12 +439,11 @@ func (self *Store) LoadSnapshotFromLegacyData(
 			continue
 		}
 
-		client_info := &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
+		client_info := &actions_proto.ClientInfo{}
 		client_path_manager := paths.NewClientPathManager(client_id)
 
 		// Read the main client record
-		err = db.GetSubject(config_obj, client_path_manager.Path(),
-			client_info.ClientInfo)
+		err = db.GetSubject(config_obj, client_path_manager.Path(), client_info)
 		if err != nil {
 			continue
 		}
@@ -394,25 +461,35 @@ func (self *Store) LoadSnapshotFromLegacyData(
 			logger.Info("<green>ClientInfo Manager</> Rebuilt %v clients from Legacy data.", count)
 		}
 
-		// Now read the ping info in case it is there.
-		ping_info := &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
-		err = db.GetSubject(config_obj, client_path_manager.Ping(), ping_info.ClientInfo)
+		// Now read the ping info in case it is there.  NOTE: We no
+		// longer write separate ping records so if these are present
+		// they must be legacy from an older version.
+		ping_info := &actions_proto.ClientInfo{}
+		err = db.GetSubject(config_obj, client_path_manager.Ping(), ping_info)
 		if err == nil {
-			client_info.Ping = ping_info.Ping
-			client_info.IpAddress = ping_info.IpAddress
-			client_info.LastHuntTimestamp = ping_info.LastHuntTimestamp
-			client_info.LastEventTableVersion = ping_info.LastEventTableVersion
-		}
+			if ping_info.Ping > client_info.Ping {
+				client_info.Ping = ping_info.Ping
+			}
 
-		serialized, err := proto.Marshal(client_info)
-		if err != nil {
-			continue
+			client_info.IpAddress = ping_info.IpAddress
+
+			if ping_info.LastHuntTimestamp > client_info.LastHuntTimestamp {
+				client_info.LastHuntTimestamp = ping_info.LastHuntTimestamp
+			}
+
+			if ping_info.LastEventTableVersion > client_info.LastEventTableVersion {
+				client_info.LastEventTableVersion = ping_info.LastEventTableVersion
+			}
 		}
 
 		self.mu.Lock()
-		self.data[client_id] = serialized
-		self.dirty = true
-		clientInfoDirty.WithLabelValues(config_obj.OrgId).Set(1.0)
+		// Assume that an existing record is fresher than the legacy
+		// record.
+		_, pres := self.data[client_id]
+		if !pres {
+			self.data[client_id] = self.newClientRecord(client_info)
+			self._SetDirty()
+		}
 		self.mu.Unlock()
 
 	}
@@ -423,9 +500,10 @@ func (self *Store) LoadSnapshotFromLegacyData(
 	return self.SaveSnapshot(ctx, config_obj, !SYNC_UPDATE)
 }
 
-func NewStorage(uuid int64) *Store {
+func NewStorage(uuid int64, config_obj *config_proto.Config) *Store {
 	return &Store{
-		data: make(map[string][]byte),
-		uuid: uuid,
+		data:       make(map[string]*clientRecord),
+		config_obj: config_obj,
+		uuid:       uuid,
 	}
 }

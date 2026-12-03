@@ -86,7 +86,7 @@ import (
 	"strings"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/Velocidex/yaml/v2"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
@@ -107,11 +107,13 @@ type SecretsService interface {
 	// to ensure the secret is valid.
 	AddSecret(ctx context.Context, scope vfilter.Scope,
 		type_name, secret_name string,
-		secret *ordereddict.Dict) error
+		secret *ordereddict.Dict,
+		principal string) error
 
 	// Grants access to the secret to the specified users.
 	ModifySecret(ctx context.Context,
-		request *api_proto.ModifySecretRequest) error
+		request *api_proto.ModifySecretRequest,
+		principal string) error
 
 	// Retrieve a secret. This function may only be called internally
 	// from VQL plugins/functions. The secrets may not be leaked into
@@ -204,7 +206,7 @@ func (self *Secret) UpdateDict(field string, target *ordereddict.Dict) error {
 	res, pres := self.Data.GetString(field)
 	if pres && res != "" {
 		tmp := make(map[string]string)
-		err := yaml.Unmarshal([]byte(res), tmp)
+		err := yaml.Unmarshal([]byte(res), &tmp)
 		if err != nil {
 			return fmt.Errorf("Secret: parsing field %v invalid yaml: %v",
 				field, err)

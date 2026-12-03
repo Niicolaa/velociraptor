@@ -353,6 +353,31 @@ message ClientConfig {
     // system has less than 2 cores. This allows to increase the
     // threadhold. Set to a large number to disable.
     uint64 low_resource_cpu_count = 53;
+
+
+    // Client specific logging configuration - this can be different
+    // from the server configuration. Usually the client does not log
+    // anything but you can enable this for debugging.
+    LoggingConfig Logging = 55;
+}
+
+message OrgRedirection {
+    // The OrgId to be redirected - this should be unique on the
+    // server.
+    string org_id = 1;
+    string org_name = 2;
+
+    // The org id that will be mapped on the remote server.
+    string redirected_org_id = 6;
+
+    // A path to an API config file created by the remote server. The
+    // API user should have the impersonate permission so it can relay
+    // API calls on behalf of the user logged into the current system.
+    string api_config_file = 3;
+
+    // The server will parse the above api_config_file at startup and
+    // fill in the details here.
+    ApiClientConfig api_config = 4;
 }
 
 message APIConfig {
@@ -513,6 +538,18 @@ message Authenticator {
     // When this is set we emit detailed logging.
     bool oidc_debug = 26;
 
+    // In many IdP the email address can be changed and is not
+    // verified. By default Velociraptor OIDC authenticator pins the
+    // email address to the immutable sub GUID reported by the OIDC
+    // server. This stops email addresss hijacking in some situation
+    // but prevents the same email from being used by different IdP
+    // servers. Set this parameter to disable this pinning and allow
+    // the same email address on different OIDC sub IDs. Be careful
+    // that users are not able to set any email address for their
+    // account in the IdP as this allows them to take over other
+    // user's accounts.
+    bool disable_email_to_sub_pin = 28;
+
 
     // Azure requires a tenancy as well.
     string tenant = 7;
@@ -619,6 +656,12 @@ message GUIConfig {
     repeated GUIUser initial_users = 17;
 
     repeated InitialOrgRecord initial_orgs = 22;
+
+    // Orgs can be redirected by the GUI. When the user selects this org,
+    // the server will re-route requests to the remote endpoint and
+    // incorporate them into the GUI. This allows distributed, isolated
+    // servers to be treated as part of the same deployment.
+    repeated OrgRedirection redirected_orgs = 26;
 
     // The authenticator to use - can not be null.
     Authenticator authenticator = 19;
@@ -764,6 +807,15 @@ message FrontendResourceControl {
     uint64 client_info_sync_time = 29;
     uint64 client_info_write_time = 30;
 
+    // Old versions of Velociraptor would write client records
+    // separately. This is no longer used as the records are combined
+    // into larger index files. However, it may still be worth writing
+    // the legacy records because it allows Velociraptor to rebuild
+    // the index if needed. This may prove to add too much to the load
+    // so we can turn it off.
+    bool client_info_skip_writing_legacy_records = 34;
+
+
     // The journal files are used to queue messages between event
     // generators and event consumers when the consumer is unable to
     // drain these quickly enough. The setting specifies the maximum
@@ -783,6 +835,14 @@ message FrontendResourceControl {
     // Disables file buffering for event queues. This may result in
     // poor performance under load.
     bool disable_file_buffering = 33;
+
+    // Various housekeeping tasks operate with lower priority on the
+    // server. This rate throttles these to a reasonable rate. Default
+    // is 100 per second. Set to -1 to disable.
+    int64 housekeep_op_rate = 35;
+
+    // How many housekeeping threads are allowed (default 4)
+    int64 housekeep_concurrency = 36;
 }
 
 
@@ -982,6 +1042,15 @@ message DatastoreConfig {
     // should not happen normally but may happen if the deployment has
     // been very active or due to a bug!
     uint64 max_dir_size = 13;
+
+    // The maximum size of stored objects in the datastore. The
+    // Datastore is assumed to contain smallish objects which are read
+    // and written atomically. This setting places a limit on the size
+    // of these objects to mainain efficiency and speed. If you hit
+    // this limit it means that you need to rethink your approach. See
+    // https://docs.velociraptor.app/knowledge_base/tips/grpc_errors/
+    // The default size is 4Mb.
+    uint64 max_object_size = 20;
 
     // How long to expire the memcache (default 10 min)
     uint64 memcache_expiration_sec = 4;
@@ -1501,9 +1570,19 @@ message Security {
     // confidential information.
     repeated string shadowed_env_vars = 4;
 
-    // This allows communication with very old clients (pre
-    // 0.68). Definitely not recommended.
-    bool allow_ancient_clients = 61;
+
+    // Clients can include labels baked into their configuration file
+    // (See `Client.labels` ).  The below regex controls which labels
+    // are accepted. By default a regex is not specified, meaning that
+    // clients may not label themselves.
+    string client_self_labels_regex = 62;
+
+    // Recent versions of Velociraptor pin API client certificates by
+    // recording their fingerprint in the user record. This allows
+    // those certificates to be easily rotated - Velociraptor will
+    // reject older certificates if the certificate was reissued. This
+    // setting disables this pinning - not recommended to set!
+    bool disable_api_certificate_pinning = 63;
 }
 
 
@@ -1540,6 +1619,7 @@ message Config {
     // Deprecated - Mail plugin setting are now provided by args.
     MailConfig Mail = 11;
 
+    // Server specific logging configuration
     LoggingConfig Logging = 23;
 
     // Minion specific overrides
@@ -1594,6 +1674,8 @@ message Config {
     // does not know or use its own org id.
     string org_id = 36;
     string org_name = 37;
+    bool org_redirected = 43;
+
     bool debug_mode = 41;
 
     // The services that will run at initialization. Note this is not

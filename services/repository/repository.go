@@ -26,7 +26,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Velocidex/yaml/v2"
 	"github.com/go-errors/errors"
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/acls"
@@ -44,9 +43,10 @@ import (
 
 // Holds multiple artifact definitions.
 type Repository struct {
-	mu       sync.Mutex
-	Data     map[string]*artifacts_proto.Artifact
-	metadata *metadataManager
+	mu         sync.Mutex
+	Data       map[string]*artifacts_proto.Artifact
+	metadata   *metadataManager
+	config_obj *config_proto.Config
 
 	// Each repository may have a parent - we search for the artifact
 	// in our parents as well.
@@ -71,6 +71,7 @@ func (self *Repository) Copy() services.Repository {
 
 	result := &Repository{
 		Data:              make(map[string]*artifacts_proto.Artifact),
+		config_obj:        self.config_obj,
 		parent:            self.parent,
 		parent_config_obj: self.parent_config_obj,
 	}
@@ -115,7 +116,7 @@ func (self *Repository) LoadYaml(
 	data string,
 	options services.ArtifactOptions) (*artifacts_proto.Artifact, error) {
 	artifact := &artifacts_proto.Artifact{}
-	err := yaml.UnmarshalStrict([]byte(sanitize_artifact_yaml(data)), artifact)
+	err := utils.YamlUnmarshalStrict([]byte(sanitize_artifact_yaml(data)), artifact)
 	if err != nil {
 		return nil, errors.Wrap(err, 0)
 	}
@@ -154,7 +155,7 @@ func (self *Repository) LoadProto(
 		}
 	}
 
-	err := validateArtifactName(artifact.Name)
+	err := utils.ValidateArtifactName(artifact.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +178,9 @@ func (self *Repository) LoadProto(
 
 	// Make sure none of the aliases already exist
 	for _, alias := range artifact.Aliases {
+		self.mu.Lock()
 		_, pres := self.Data[alias]
+		self.mu.Unlock()
 		if pres && !options.AllowOverridingAlias {
 			return nil, fmt.Errorf("%s: Artifact Alias is already taken %s",
 				artifact.Name, alias)
@@ -203,6 +206,14 @@ func (self *Repository) LoadProto(
 	// Normalize the artifact by converting the deprecated Queries
 	// field to the Query field.
 	for _, source := range artifact.Sources {
+		// Validate the source name as well.
+		if source.Name != "" {
+			err := utils.ValidateArtifactName(source.Name)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		if source.Query == "" {
 			for _, query := range source.Queries {
 				source.Query += "\n" + query
@@ -309,18 +320,18 @@ func (self *Repository) LoadProto(
 		}
 	}
 
+	self.mu.Lock()
+
 	// Prevent built in artifacts from being overridden.
 	if !options.ArtifactIsBuiltIn {
-		self.mu.Lock()
 		existing_artifact, pres := self.Data[artifact.Name]
-		self.mu.Unlock()
 		if pres && existing_artifact.BuiltIn {
+			self.mu.Unlock()
 			return nil, fmt.Errorf("Unable to override built in artifact %v",
 				artifact.Name)
 		}
 	}
 
-	self.mu.Lock()
 	self.Data[artifact.Name] = artifact
 	for _, alias := range artifact.Aliases {
 		// Make a copy of the artifact definition
@@ -331,7 +342,8 @@ func (self *Repository) LoadProto(
 	}
 	self.mu.Unlock()
 
-	return artifact, nil
+	return artifact, updateTools(
+		context.Background(), self.config_obj, artifact)
 }
 
 func (self *Repository) GetArtifactType(
@@ -606,26 +618,5 @@ func updateTools(
 			return err
 		}
 	}
-	return nil
-}
-
-var (
-	artifactNameRegex      = regexp.MustCompile("^[a-zA-Z0-9_.]+$")
-	artifactComponentRegex = regexp.MustCompile("^[0-9]")
-)
-
-func validateArtifactName(name string) error {
-	if !artifactNameRegex.MatchString(name) {
-		return errors.New(
-			"Invalid artifact name. Can only contain characters in this set 'a-zA-Z0-9_.'")
-	}
-
-	for _, part := range strings.Split(name, ".") {
-		if artifactComponentRegex.MatchString(part) {
-			return errors.New(
-				"Invalid artifact name. Name parts can not start with a number'")
-		}
-	}
-
 	return nil
 }

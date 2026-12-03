@@ -40,10 +40,22 @@ func GzipUncompress(raw []byte) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+func GzipCompress(raw []byte) ([]byte, error) {
+	buf := &bytes.Buffer{}
+	writer, err := gzip.NewWriterLevel(buf, 9)
+	if err != nil {
+		return nil, err
+	}
+	writer.Write(raw)
+	writer.Close()
+
+	return buf.Bytes(), err
+}
+
 func Uncompress(
 	ctx context.Context, compressed []byte) ([]byte, error) {
 
-	return UncompressWithLimit(ctx, compressed, constants.MEMORY_LARGE)
+	return UncompressWithLimit(ctx, compressed, constants.MAX_MEMORY_LARGE)
 }
 
 func UncompressWithLimit(

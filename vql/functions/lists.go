@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/Velocidex/ordereddict"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -108,55 +109,6 @@ func (self JoinFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *v
 	}
 }
 
-type FilterFunctionArgs struct {
-	List      []vfilter.Any   `vfilter:"required,field=list,doc=A list of items to filter"`
-	Regex     string          `vfilter:"optional,field=regex,doc=A regex to test each item"`
-	Condition *vfilter.Lambda `vfilter:"optional,field=condition,doc=A VQL lambda to use to filter elements"`
-}
-type FilterFunction struct{}
-
-func (self *FilterFunction) Call(ctx context.Context,
-	scope vfilter.Scope,
-	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor(ctx, "filter", args)()
-	arg := &FilterFunctionArgs{}
-	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
-	if err != nil {
-		scope.Log("filter: %s", err.Error())
-		return &vfilter.Null{}
-	}
-
-	if arg.Condition != nil {
-		if arg.Regex != "" {
-			scope.Log("ERROR:filter: Both regex and condition are specified - Will only use the condition and ignore regex!")
-		}
-
-		result := []types.Any{}
-		for _, item := range arg.List {
-			if scope.Bool(arg.Condition.Reduce(ctx, scope, []vfilter.Any{item})) {
-				result = append(result, item)
-			}
-		}
-		return result
-	}
-
-	result := []types.Any{}
-	for _, item := range arg.List {
-		if scope.Match(arg.Regex, item) {
-			result = append(result, item)
-		}
-	}
-	return result
-}
-
-func (self FilterFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
-	return &vfilter.FunctionInfo{
-		Name:    "filter",
-		Doc:     "Filters a strings array by regex.",
-		ArgType: type_map.AddType(scope, &FilterFunctionArgs{}),
-	}
-}
-
 type LenFunctionArgs struct {
 	List vfilter.Any `vfilter:"required,field=list,doc=A list of items to filter"`
 }
@@ -174,11 +126,11 @@ func (self *LenFunction) Call(ctx context.Context,
 	}
 
 	switch t := arg.List.(type) {
-	case types.LazyExpr:
-		arg.List = t.Reduce(ctx)
-
 	case types.Materializer:
 		arg.List = t.Materialize(ctx, scope)
+
+	case types.LazyExpr:
+		arg.List = t.Reduce(ctx)
 	}
 
 	slice := reflect.ValueOf(arg.List)
@@ -191,7 +143,7 @@ func (self *LenFunction) Call(ctx context.Context,
 		return slice.Len()
 	}
 
-	dict, ok := arg.List.(*ordereddict.Dict)
+	dict, ok := arg.List.(utils.Lengther)
 	if ok {
 		return dict.Len()
 	}
@@ -282,7 +234,6 @@ func (self SliceFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 
 func init() {
 	vql_subsystem.RegisterFunction(&SliceFunction{})
-	vql_subsystem.RegisterFunction(&FilterFunction{})
 	vql_subsystem.RegisterFunction(&ArrayFunction{})
 	vql_subsystem.RegisterFunction(&JoinFunction{})
 	vql_subsystem.RegisterFunction(&LenFunction{})

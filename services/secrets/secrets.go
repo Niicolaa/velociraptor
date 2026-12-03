@@ -103,6 +103,27 @@ func (self *SecretsService) getSecretDefinition(
 }
 
 func (self *SecretsService) getSecret(
+	ctx context.Context, type_name, secret_name string,
+	requesting_org string) (*services.Secret, error) {
+
+	result, err := self.loadSecret(ctx, type_name, secret_name)
+	if err != nil {
+		return nil, err
+	}
+
+	// This is a cross org request - check if it is allowed
+	if requesting_org != self.config_obj.OrgId &&
+		!result.VisibleToAllOrgs &&
+		!utils.InString(result.Orgs, requesting_org) {
+		return nil, utils.Wrap(utils.PermissionDenied,
+			"Secret %v not allowed to be accessed from org %v",
+			secret_name, requesting_org)
+	}
+
+	return result, nil
+}
+
+func (self *SecretsService) loadSecret(
 	ctx context.Context, type_name, secret_name string) (
 	*services.Secret, error) {
 	secret, err := self.secrets_lru.Get(SecretLRUKey(type_name, secret_name))
@@ -124,7 +145,7 @@ func (self *SecretsService) getSecret(
 	// If we don't have the secret ourselves, but we have a delegate
 	// manager, we can call them to try and resolve the secret.
 	if self.parent != nil && utils.IsNotFound(err) {
-		return self.parent.getSecret(ctx, type_name, secret_name)
+		return self.parent.getSecret(ctx, type_name, secret_name, self.config_obj.OrgId)
 	}
 
 	if err != nil {
@@ -136,13 +157,16 @@ func (self *SecretsService) getSecret(
 		return nil, err
 	}
 
+	// Add to the lru
 	return result, self.secrets_lru.Set(
 		SecretLRUKey(type_name, secret_name), result)
 }
 
 func (self *SecretsService) AddSecret(ctx context.Context,
 	scope vfilter.Scope,
-	type_name, secret_name string, secret *ordereddict.Dict) error {
+	type_name, secret_name string,
+	secret *ordereddict.Dict,
+	principal string) error {
 
 	secrets_definition, err := self.getSecretDefinition(ctx, type_name)
 	if err != nil {
@@ -170,7 +194,7 @@ func (self *SecretsService) AddSecret(ctx context.Context,
 		tmp := make(map[string]string)
 		field_val, pres := secret.GetString(yaml_field)
 		if pres {
-			err := yaml.Unmarshal([]byte(field_val), tmp)
+			err := yaml.Unmarshal([]byte(field_val), &tmp)
 			if err != nil {
 				return fmt.Errorf("Unable to verify secret for type %v: "+
 					"While verifying %v: %w", type_name, yaml_field, err)
@@ -185,7 +209,15 @@ func (self *SecretsService) AddSecret(ctx context.Context,
 	}
 
 	secret_record := NewSecret(type_name, secret_name, secret)
-	return self.setSecret(ctx, secret_record)
+	err = self.setSecret(ctx, secret_record)
+	if err != nil {
+		return err
+	}
+
+	return services.LogAudit(ctx, self.config_obj, principal, "Secret Added",
+		ordereddict.NewDict().
+			Set("Name", secret_record.Name).
+			Set("Type", type_name))
 }
 
 // Store the secret in datastore
@@ -300,13 +332,21 @@ func (self *SecretsService) deleteSecret(
 }
 
 func (self *SecretsService) ModifySecret(ctx context.Context,
-	request *api_proto.ModifySecretRequest) error {
+	request *api_proto.ModifySecretRequest,
+	principal string) error {
 
 	if request.Delete {
-		return self.deleteSecret(ctx, request.TypeName, request.Name)
+		err := self.deleteSecret(ctx, request.TypeName, request.Name)
+		if err != nil {
+			return err
+		}
+		return services.LogAudit(ctx, self.config_obj, principal, "Secret Deleted",
+			ordereddict.NewDict().
+				Set("Name", request.Name))
 	}
 
-	secret_record, err := self.getSecret(ctx, request.TypeName, request.Name)
+	secret_record, err := self.getSecret(ctx,
+		request.TypeName, request.Name, self.config_obj.OrgId)
 	if err != nil {
 		return err
 	}
@@ -341,13 +381,22 @@ func (self *SecretsService) ModifySecret(ctx context.Context,
 	secret_record.Orgs = orgs.Keys()
 	secret_record.VisibleToAllOrgs = request.VisibleToAllOrgs
 
-	return self.setSecret(ctx, secret_record)
+	err = self.setSecret(ctx, secret_record)
+	if err != nil {
+		return err
+	}
+	return services.LogAudit(ctx, self.config_obj, principal, "Secret Modified",
+		ordereddict.NewDict().
+			Set("Name", request.Name).
+			Set("Modification", request))
+
 }
 
 func (self *SecretsService) GetSecret(ctx context.Context,
 	principal, type_name, secret_name string) (*services.Secret, error) {
 
-	secret_record, err := self.getSecret(ctx, type_name, secret_name)
+	secret_record, err := self.getSecret(ctx,
+		type_name, secret_name, self.config_obj.OrgId)
 	if err != nil {
 		return nil, err
 	}
@@ -365,9 +414,16 @@ func (self *SecretsService) GetSecret(ctx context.Context,
 func (self *SecretsService) GetSecretMetadata(ctx context.Context,
 	type_name, secret_name string) (*services.Secret, error) {
 
-	secret_record, err := self.getSecret(ctx, type_name, secret_name)
+	secret_record, err := self.getSecret(ctx,
+		type_name, secret_name, self.config_obj.OrgId)
 	if err != nil {
 		return nil, err
+	}
+
+	// For non root orgs hide the other orgs that this secret may be
+	// shared with.
+	if !utils.IsRootOrg(self.config_obj.OrgId) {
+		secret_record.Orgs = nil
 	}
 
 	return &services.Secret{

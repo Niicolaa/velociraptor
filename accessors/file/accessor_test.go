@@ -169,11 +169,11 @@ func (self *AccessorWindowsTestSuite) TestSymlinks() {
 
 	// Now glob through the files - this should not lock up since
 	// the cycle should be detected.
-	globber := glob.NewGlobber()
+	globber := glob.NewGlobber(scope)
 	defer globber.Close()
 
-	glob_path, _ := accessors.NewGenericOSPath("**/*.txt")
-	globber.Add(glob_path)
+	globber.AddGlob("**/*.txt",
+		accessors.MustNewGenericOSPath(""))
 
 	hits := []string{}
 	tmp_path, _ := accessors.NewGenericOSPath(self.tmpdir)

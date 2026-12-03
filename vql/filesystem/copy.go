@@ -118,28 +118,9 @@ func (self CopyFunction) Call(ctx context.Context,
 			arg.Destination)
 	}
 
-	// We are about to write on the filesystem - make sure the user
-	// has write access.
-	err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_WRITE)
-	if err != nil {
-		scope.Log("copy: %s", err.Error())
-		return vfilter.Null{}
-	}
-
-	// Make sure we are allowed to write there.
-	err = file.CheckPath(arg.Destination)
-	if err != nil {
-		scope.Log("copy: %s", err.Error())
-		return vfilter.Null{}
-	}
-
-	flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
-	if arg.Append {
-		flags = os.O_WRONLY | os.O_APPEND
-	}
-
 	if arg.Directories {
-		err = os.MkdirAll(filepath.Dir(arg.Destination), dir_permissions)
+		err = file.CreateIntermediateDirectories(scope,
+			filepath.Dir(arg.Destination), dir_permissions)
 		if err != nil {
 			scope.Log("copy: Failed to create directories for %v: %v",
 				arg.Destination, err)
@@ -147,17 +128,16 @@ func (self CopyFunction) Call(ctx context.Context,
 		}
 	}
 
+	flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	if arg.Append {
+		flags = os.O_WRONLY | os.O_APPEND
+	}
+
 	// Make sure the file is fully closed when the scope is destroyed.
 	sub_ctx, cancel := context.WithCancel(ctx)
 	_ = scope.AddDestructor(cancel)
 
-	err = file.CheckPath(arg.Destination)
-	if err != nil {
-		scope.Log("ERROR:copy: %v", err)
-		return vfilter.Null{}
-	}
-
-	to, err := os.OpenFile(arg.Destination, flags, permissions)
+	to, err := file.OpenFileForWriting(scope, arg.Destination, flags, permissions)
 	if err != nil {
 		scope.Log("copy: Failed to open %v for writing: %v",
 			arg.Destination, err)
@@ -171,7 +151,7 @@ func (self CopyFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
-	return arg.Destination
+	return to.Name()
 }
 
 func (self CopyFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {

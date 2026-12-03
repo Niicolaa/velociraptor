@@ -23,13 +23,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Velocidex/yaml/v2"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/config"
 	"www.velocidex.com/golang/velociraptor/constants"
 	logging "www.velocidex.com/golang/velociraptor/logging"
 	utils "www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter/types"
 )
@@ -224,10 +224,12 @@ func exportAccessors(old_data []*api_proto.Completion) []*api_proto.Completion {
 				Description: description.Description,
 				Type:        "Accessor",
 				Metadata:    metadata,
+				Version:     uint64(description.Version),
 			}
 		} else {
 			// Update the record with new information
 			new_item.Metadata = metadata
+			new_item.Version = uint64(description.Version)
 		}
 
 		if !utils.InString(new_item.Platforms, platform) {
@@ -283,7 +285,7 @@ func doVQLExport() error {
 		data, err := utils.ReadAllWithLimit(*vql_info_export_old_file,
 			constants.MAX_MEMORY)
 		if err == nil {
-			err = yaml.Unmarshal(data, &old_data)
+			err = utils.YamlUnmarshalStrict(data, &old_data)
 			if err != nil {
 				return fmt.Errorf("Unmarshal file: %w", err)
 			}

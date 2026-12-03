@@ -43,13 +43,13 @@ func TestAccessorRawReg(t *testing.T) {
 		root_path, err := accessors.NewWindowsOSPath(root.String())
 		assert.NoError(t, err)
 
-		globber := glob.NewGlobber()
+		globber := glob.NewGlobber(scope)
 		defer globber.Close()
 
-		glob_path, err := accessors.NewLinuxOSPath("/SAM/Domains/*/*")
 		assert.NoError(t, err)
 
-		globber.Add(glob_path)
+		globber.AddGlob("/SAM/Domains/*/*",
+			accessors.MustNewWindowsRegistryPath(""))
 
 		hits := []string{}
 		for hit := range globber.ExpandWithContext(

@@ -42,6 +42,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/third_party/zip"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
+	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/types"
 )
@@ -86,6 +87,10 @@ func (self *Tracker) Inc(filename string) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
+	if len(filename) > 100 {
+		filename = filename[:100] + "..."
+	}
+
 	prev := self.refs[filename]
 	self.refs[filename] = prev + 1
 }
@@ -108,6 +113,10 @@ func (self *Tracker) Dec(filename string) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
+	if len(filename) > 100 {
+		filename = filename[:100] + "..."
+	}
+
 	prev, ok := self.refs[filename]
 	if ok {
 		prev--
@@ -116,10 +125,10 @@ func (self *Tracker) Dec(filename string) {
 		} else {
 			self.refs[filename] = prev
 		}
-
-	} else {
-		panic(filename)
+		return
 	}
+
+	fmt.Printf("ZipTracker: Close of untracked Open: %v\n", filename)
 }
 
 func (self *Tracker) ProfileWriter(ctx context.Context,
@@ -308,10 +317,16 @@ func (self *ZipFileCache) maybeGetPassword() string {
 		}
 
 		password, ok := password_any.(string)
-		if ok {
+		if ok && password != "" {
 			return password
 		}
 
+	}
+	if self.zip_file_name != "" {
+		if password, ok := vql_subsystem.CacheGet(
+			self.scope, constants.ZIP_PASSWORDS+":"+self.zip_file_name).(string); ok && password != "" {
+			return password
+		}
 	}
 	// If not in scope, check context
 	password_any, ok := self.scope.GetContext(constants.ZIP_PASSWORDS)

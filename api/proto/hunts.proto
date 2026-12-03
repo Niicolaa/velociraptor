@@ -186,6 +186,7 @@ message ListHuntsResponse {
 message GetHuntRequest {
     string hunt_id = 1;
     bool include_request = 2;
+    bool include_truncated_request = 3;
 }
 
 message GetHuntResultsRequest {
@@ -217,6 +218,9 @@ message HuntMutation {
 
     // The user who is initiating the mutation.
     string user = 9;
+
+    // This performs a scan across the hunt and updates the stats.
+    bool recalculate = 10;
 }
 
 message HuntTags {

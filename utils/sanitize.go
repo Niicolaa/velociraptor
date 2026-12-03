@@ -1,8 +1,12 @@
 package utils
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	errors "github.com/go-errors/errors"
 )
 
 // These functions are used to sanitize a path component for storage
@@ -231,4 +235,46 @@ func UnsanitizeComponentForZip(component string) string {
 			j++
 		}
 	}
+}
+
+var (
+	artifactNameRegex = regexp.MustCompile("^[a-zA-Z0-9_. -]+$")
+	// In v0.77.3 a very restrictive check broke a bunch of artifacts.
+	//artifactNameRegex      = regexp.MustCompile("^[a-zA-Z0-9_.]+$")
+	artifactComponentRegex = regexp.MustCompile("^[0-9]")
+)
+
+func ValidateArtifactNameAndSource(name string) error {
+	parts := strings.Split(name, "/")
+	err := ValidateArtifactName(parts[0])
+	if err != nil {
+		return err
+	}
+
+	if len(parts) == 1 {
+		return nil
+	}
+
+	if len(parts) == 2 {
+		return ValidateArtifactName(parts[1])
+	}
+
+	return errors.New("Artifact name can only have one source")
+}
+
+func ValidateArtifactName(name string) error {
+	if !artifactNameRegex.MatchString(name) {
+		return fmt.Errorf(
+			"Invalid artifact name `%v`. Can only contain characters in this set [a-zA-Z0-9_. -]", name)
+	}
+
+	for _, part := range strings.Split(name, ".") {
+		if artifactComponentRegex.MatchString(part) {
+			return fmt.Errorf(
+				"Invalid artifact name `%v`. Name parts can not start with a number'",
+				name)
+		}
+	}
+
+	return nil
 }

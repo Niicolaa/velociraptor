@@ -138,10 +138,11 @@ func (self *metadataManager) HouseKeeping(
 			// tests where the time is mocked for the After(delay)
 			// above does not work.
 			if utils.GetTime().Now().Sub(last_try) < time.Second*10 {
-				utils.SleepWithCtx(ctx, time.Minute)
+				if !utils.SleepWithCtx(ctx, time.Minute) {
+					return
+				}
 				continue
 			}
-
 			_ = self.SaveMetadata(ctx, config_obj, repository)
 		}
 	}
@@ -150,6 +151,12 @@ func (self *metadataManager) HouseKeeping(
 func (self *metadataManager) SaveMetadata(
 	ctx context.Context, config_obj *config_proto.Config,
 	repository services.Repository) error {
+
+	closer, err := services.GetHousekeepSlot(ctx, config_obj)
+	if err != nil {
+		return err
+	}
+	defer closer()
 
 	db, err := datastore.GetDB(config_obj)
 	if err != nil {
@@ -210,7 +217,7 @@ func (self *metadataManager) SaveMetadata(
 
 	self.mu.Unlock()
 
-	// Flush the metadata file in the background.
+	// Flush the metadata file.
 	return db.SetSubject(config_obj, path_manager.Metadata(),
 		metadata_proto)
 }

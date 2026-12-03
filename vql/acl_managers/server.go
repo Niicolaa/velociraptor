@@ -88,9 +88,25 @@ func (self *ServerACLManager) CheckAccess(
 	}
 
 	for _, permission := range permissions {
+		// The ORG_ADMIN permission is only meaningful when evaluated
+		// against the root org.
+		if permission == acls.ORG_ADMIN {
+			root_policy, err := self.GetPolicyInOrg(services.ROOT_ORG_ID)
+			if err != nil {
+				return false, acls.PermissionDenied
+			}
+
+			ok, err := services.CheckAccessWithToken(root_policy, permission)
+			if !ok || err != nil {
+				return false, err
+			}
+			continue
+		}
+
+		// Other permissions are checked against the calling org.
 		ok, err := services.CheckAccessWithToken(policy, permission)
 		if !ok || err != nil {
-			return ok, err
+			return false, err
 		}
 	}
 
@@ -141,14 +157,6 @@ func (self *ServerACLManager) CheckAccessInOrg(
 	}
 
 	return true, nil
-}
-
-// NOOP because we always use the same token for all comparisons.
-func (self *ServerACLManager) SwitchDefaultOrg(config_obj *config_proto.Config) {
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
-	self.config_obj = config_obj
 }
 
 func (self *ServerACLManager) CheckAccessWithArgs(

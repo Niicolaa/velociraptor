@@ -76,19 +76,20 @@ sources:
                                       else="80"))
 
        LET add_to_in_chain(DstAddr, DstPort) = (pathToNFT, 'add', 'rule', 'inet',
-             TableName, 'inbound_chain', 'ip', 'saddr', host(name=DstAddr)[0],
+             TableName, 'inbound_chain', 'ip', 'saddr', DstAddr,
              'tcp', 'sport', '{', DstPort, '}', 'ct', 'state', 'established', 'accept')
 
        LET add_to_out_chain(DstAddr, DstPort) = (pathToNFT, 'add', 'rule', 'inet',
-             TableName, 'outbound_chain', 'ip', 'daddr', host(name=DstAddr)[0],
+             TableName, 'outbound_chain', 'ip', 'daddr', DstAddr,
              'tcp', 'dport', '{', DstPort, '}', 'ct', 'state', 'established,new', 'accept')
 
        // extract Velociraptor config for policy
-       LET extracted_config <= SELECT get_domain(URL=_value) AS DstAddr,
-                                      get_port(URL=_value) AS DstPort,
-                                      'VelociraptorFrontEnd' AS Description,
-                                      _value AS URL
-         FROM foreach(row=config.server_urls)
+       LET extracted_config <= SELECT
+           host(name=get_domain(URL=_value))[0] || get_domain(URL=_value) AS DstAddr,
+           get_port(URL=_value) AS DstPort,
+           'VelociraptorFrontEnd' AS Description,
+           _value AS URL
+        FROM foreach(row=config.server_urls)
 
        LET send_message_box(Msg) = SELECT timestamp(epoch=now()) AS Time,
                                           Result

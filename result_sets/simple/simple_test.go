@@ -1,6 +1,7 @@
 package simple_test
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -9,11 +10,13 @@ import (
 	"github.com/Velocidex/ordereddict"
 
 	"github.com/stretchr/testify/suite"
+	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/result_sets/simple"
@@ -52,12 +55,10 @@ func (self *ResultSetTestSuite) SetupTest() {
 }
 
 func (self *ResultSetTestSuite) TestResultSetSimple() {
-	path_manager, err := artifacts.NewArtifactPathManager(
-		self.Ctx, self.ConfigObj,
-		self.client_id,
-		self.flow_id,
-		"Generic.Client.Info/BasicInformation")
-	assert.NoError(self.T(), err)
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		self.ConfigObj, self.client_id, self.flow_id,
+		"Generic.Client.Info/BasicInformation",
+		artifact_modes.MODE_CLIENT)
 
 	writer, err := result_sets.NewResultSetWriter(
 		self.file_store, path_manager.Path(),
@@ -104,7 +105,8 @@ func (self *ResultSetTestSuite) TestResultSetSimple() {
 
 func (self *ResultSetTestSuite) TestResultSetWriter() {
 	// Write some flow logs.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(
 		self.file_store, path_manager, nil, utils.SyncCompleter, true)
 	assert.NoError(self.T(), err)
@@ -147,7 +149,8 @@ func (self *ResultSetTestSuite) TestResultSetWriter() {
 
 func (self *ResultSetTestSuite) TestResultSetUpdaterBulkJSONL() {
 	// Write some flow logs.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(
 		self.file_store, path_manager, nil, utils.SyncCompleter, true)
 	assert.NoError(self.T(), err)
@@ -161,6 +164,7 @@ func (self *ResultSetTestSuite) TestResultSetUpdaterBulkJSONL() {
 		self.file_store, path_manager, nil, utils.SyncCompleter,
 		result_sets.AppendMode)
 	assert.NoError(self.T(), err)
+	defer rs.Close()
 
 	// Update a row with a new record which is shorter than the old
 	// record, new record will be slotted inside the existing record
@@ -206,7 +210,8 @@ func (self *ResultSetTestSuite) TestResultSetUpdaterBulkJSONL() {
 
 func (self *ResultSetTestSuite) TestResultSetUpdaterWithAppend() {
 	// Write some flow logs.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(
 		self.file_store, path_manager, nil, utils.SyncCompleter, true)
 	assert.NoError(self.T(), err)
@@ -224,6 +229,8 @@ func (self *ResultSetTestSuite) TestResultSetUpdaterWithAppend() {
 	// Update with a long string will push the new record to the end of the result set.
 	err = rs.Update(1, ordereddict.NewDict().Set("Foo", "A very long string"))
 	assert.NoError(self.T(), err)
+
+	rs.Close()
 
 	// Append a new row to the end of the result_set.
 	rs, err = result_sets.NewResultSetWriter(
@@ -249,7 +256,9 @@ func (self *ResultSetTestSuite) TestResultSetUpdaterWithAppend() {
 
 func (self *ResultSetTestSuite) TestResultSetUpdaterSeparateRows() {
 	// Write some flow logs.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
+
 	rs, err := result_sets.NewResultSetWriter(
 		self.file_store, path_manager, nil, utils.SyncCompleter, true)
 	assert.NoError(self.T(), err)
@@ -264,6 +273,7 @@ func (self *ResultSetTestSuite) TestResultSetUpdaterSeparateRows() {
 		self.file_store, path_manager, nil, utils.SyncCompleter,
 		result_sets.AppendMode)
 	assert.NoError(self.T(), err)
+	defer rs.Close()
 
 	// Update a row with a new record which is shorter than the old
 	// record, new record will be slotted inside the existing record
@@ -303,7 +313,8 @@ func (self *ResultSetTestSuite) TestResultSetWriterWithCompletion() {
 	var mu sync.Mutex
 	result := ordereddict.NewDict()
 
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(self.file_store, path_manager,
 		nil,
 		func() {
@@ -332,7 +343,8 @@ func (self *ResultSetTestSuite) TestResultSetWriterWithCompletion() {
 
 func (self *ResultSetTestSuite) TestResultSetWriterTruncate() {
 	// Write some flow logs.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(self.file_store,
 		path_manager, nil, utils.SyncCompleter, false /* truncate */)
 	assert.NoError(self.T(), err)
@@ -390,7 +402,8 @@ func (self *ResultSetTestSuite) TestResultSetWriterWriteJSONL() {
 	// the data to the file. However we don't know any of the row
 	// indexes in the JSON blob, but we do know how many rows it
 	// is in total.
-	path_manager := paths.NewFlowPathManager(self.client_id, self.flow_id).Log()
+	path_manager := paths.NewFlowPathManager(
+		self.client_id, self.flow_id).Log()
 	rs, err := result_sets.NewResultSetWriter(self.file_store, path_manager,
 		nil, utils.SyncCompleter, result_sets.AppendMode)
 	assert.NoError(self.T(), err)
@@ -415,6 +428,21 @@ func (self *ResultSetTestSuite) TestResultSetWriterWriteJSONL() {
 
 	value, _ := rows[0].GetInt64("Foo")
 	assert.Equal(self.T(), value, int64(3))
+}
+
+func (self *ResultSetTestSuite) TestMissingResultSetNotFound() {
+	missing_path := paths.NewFlowPathManager(
+		self.client_id, "F.MISSING").UploadMetadata()
+
+	_, err := result_sets.NewResultSetReader(self.file_store, missing_path)
+	assert.Error(self.T(), err)
+	assert.True(self.T(), errors.Is(err, utils.NotFoundError))
+	assert.True(self.T(), errors.Is(err, os.ErrNotExist))
+	assert.True(self.T(), utils.IsNotFound(err))
+
+	proto_err := utils.MakeError(err)
+	assert.Equal(self.T(), api_proto.ErrorCode_NOT_FOUND, proto_err.GetCode())
+	assert.True(self.T(), errors.Is(utils.GetError(proto_err), utils.NotFoundError))
 }
 
 func TestResultSets(t *testing.T) {

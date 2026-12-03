@@ -42,6 +42,7 @@ var (
 			"password",
 			"private_key",
 			"hostname",
+			"hostkey",
 		},
 		Template: map[string]string{
 			"username": "uploader",
@@ -127,6 +128,54 @@ var (
 		Template: map[string]string{
 			"cluster_url": "https://your-cluster.region.kusto.windows.net",
 			"table":       "RawVelociraptorEvents",
+		},
+	}, {
+		TypeName:    constants.AZURE_MONITOR_CREDS,
+		Description: "Credentials to be used in azure_monitor_upload() calls.",
+		// Credentials are optional in the secret - they may instead come from
+		// AZURE_* environment variables, a managed identity or the default
+		// credential chain. Only the ingestion destination is mandatory.
+		Verifier: `x=>x.logs_ingestion_endpoint AND x.dcr_immutable_id`,
+		Fields: []string{
+			"logs_ingestion_endpoint",
+			"dcr_immutable_id",
+			"stream_name",
+			"table",
+			"client_id",
+			"client_secret",
+			"tenant_id",
+			"managed_identity",
+			"managed_identity_client_id",
+			"default_credential",
+			"skip_verify",
+			"root_ca",
+		},
+		Template: map[string]string{
+			"logs_ingestion_endpoint": "https://your-dce-or-dcr.region.ingest.monitor.azure.com",
+			"stream_name":             "Custom-RawVelociraptorEvents_CL",
+			"table":                   "RawVelociraptorEvents_CL",
+			"skip_verify":             "FALSE",
+		},
+	}, {
+		TypeName:    constants.KAFKA_CREDS,
+		Description: "Brokers and credentials to be used in kafka_upload() and kafka_consume() calls.",
+		Verifier:    "x=>x.brokers",
+		Fields: []string{
+			"brokers",
+			"sasl_mechanism",
+			"username",
+			"password",
+			"use_tls",
+			"root_ca",
+			"skip_verify",
+			"client_cert",
+			"client_key",
+		},
+		Template: map[string]string{
+			"brokers":        "# Add brokers one per line\n# kafka1.example.com:9093\n",
+			"sasl_mechanism": "SCRAM-SHA-256",
+			"use_tls":        "TRUE",
+			"skip_verify":    "FALSE",
 		},
 	}, {
 		TypeName:    constants.SMTP_CREDS,

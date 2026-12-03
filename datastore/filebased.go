@@ -168,6 +168,23 @@ func (self *FileBaseDataStore) SetSubjectWithCompletion(
 	return writeContentToFile(self, config_obj, urn, serialized_content)
 }
 
+func (self *FileBaseDataStore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+
+	filename := AsDatastoreFilename(self, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	stat, err := os.Lstat(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	return api.NewFileInfoAdapter(stat, urn.AsFilestorePath(), nil), nil
+}
+
 func (self *FileBaseDataStore) DeleteSubjectWithCompletion(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, completion func()) error {
@@ -308,7 +325,20 @@ func writeContentToFile(
 		return datastoreNotConfiguredError
 	}
 
+	max_size := uint64(constants.MAX_DATASTORE_OBJECTS)
+	if config_obj.Datastore.MaxObjectSize > 0 {
+		max_size = config_obj.Datastore.MaxObjectSize
+	}
+
+	if uint64(len(data)) > max_size {
+		return utils.Wrap(utils.MemoryError, "Datastore object exceeded")
+	}
+
 	filename := AsDatastoreFilename(db, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return err
+	}
 
 	// Truncate the file immediately so we don't need to make a second
 	// syscall. Empirically on Linux, a truncate call always works,
@@ -353,7 +383,13 @@ func readContentFromFile(
 		return nil, datastoreNotConfiguredError
 	}
 
-	file, err := os.Open(AsDatastoreFilename(db, config_obj, urn))
+	filename := AsDatastoreFilename(db, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := os.Open(filename)
 	if err == nil {
 		defer file.Close()
 
@@ -441,4 +477,14 @@ func (self *FileBaseDataStore) SetBuffer(
 		completion()
 	}
 	return err
+}
+
+// Check for directory traversal sequences. These should never happen
+// but we have a second layer of defense here.
+func checkPath(path string) error {
+	if strings.Contains(path, "/../") {
+		return utils.Wrap(utils.InvalidArgError, "Directory traversal not supported")
+	}
+
+	return nil
 }

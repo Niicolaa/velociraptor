@@ -81,6 +81,7 @@ func (self *TestSuite) SetupTest() {
 	self.ConfigObj.Services.HuntDispatcher = true
 	self.ConfigObj.Services.HuntManager = true
 	self.ConfigObj.Services.ServerArtifacts = true
+	self.ConfigObj.Services.SchedulerService = true
 	self.ConfigObj.Services.VfsService = true
 
 	self.TestSuite.SetupTest()
@@ -212,13 +213,13 @@ func (self *TestSuite) TestVFSAccessor() {
 	accessor, err := accessors.GetAccessor("vfs", scope)
 	assert.NoError(self.T(), err)
 
-	globber := glob.NewGlobber()
+	globber := glob.NewGlobber(scope)
 	defer globber.Close()
 
-	glob_path, err := accessors.NewGenericOSPath("/**")
 	assert.NoError(self.T(), err)
 
-	globber.Add(glob_path)
+	globber.AddGlob("/**",
+		accessors.MustNewGenericOSPath(""))
 
 	hits := []string{}
 	file_content := ordereddict.NewDict()

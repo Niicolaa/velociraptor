@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/go-errors/errors"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -57,6 +56,12 @@ func (self CatPlugin) Call(
 			return
 		}
 
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("cat: %v", err)
+			return
+		}
+
 		raw_accessor, ok := accessor.(accessors.RawFileAPIAccessor)
 		if !ok {
 			scope.Log("cat: accessor has no underlying file")
@@ -78,7 +83,9 @@ func (self CatPlugin) Call(
 
 		if arg.Timeout > 0 {
 			go func() {
-				utils.SleepWithCtx(ctx, time.Second*time.Duration(arg.Timeout))
+				_ = utils.SleepWithCtx(
+					ctx, time.Second*time.Duration(arg.Timeout))
+
 				fd.Close()
 			}()
 		}
@@ -86,11 +93,11 @@ func (self CatPlugin) Call(
 		for {
 			buffer := make([]byte, arg.Chunk)
 			n, err := fd.Read(buffer)
-			if errors.Is(err, io.EOF) || n == 0 {
+			if n == 0 {
 				return
 			}
 
-			if err != nil {
+			if err != nil && err != io.EOF {
 				scope.Log("cat: %v", err)
 				return
 			}

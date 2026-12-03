@@ -2,9 +2,10 @@ package parsers
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/Velocidex/yaml/v2"
+	"go.yaml.in/yaml/v4"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/json"
@@ -57,15 +58,20 @@ func (self ParseYamlFunction) Call(
 		return nil
 	}
 
-	// Unmarshal the YAML in such a way that we maintain the order
-	// of keys.
-	var parsed yaml.MapSlice
-	err = yaml.Unmarshal(data, &parsed)
+	// Load the YAML as nodes so mappings can be traversed in source order.
+	var parsed yaml.Node
+	err = yaml.Load(data, &parsed,
+		yaml.WithV2Defaults(),
+		yaml.WithSingleDocument())
 	if err != nil {
 		scope.Log("parse_yaml: %v", err)
 		return nil
 	}
-	result := yamlToDict(parsed)
+	result, err := yamlToDict(&parsed, 0)
+	if err != nil {
+		scope.Log("parse_yaml: %v", err)
+		return nil
+	}
 	result_dict, ok := result.(*ordereddict.Dict)
 	if len(arg.Schema) == 0 || !ok {
 		return result
@@ -92,31 +98,45 @@ func (self ParseYamlFunction) Call(
 	return result_dict
 }
 
-func yamlToDict(item interface{}) interface{} {
-	switch t := item.(type) {
-	case yaml.MapSlice:
+func yamlToDict(node *yaml.Node, depth int) (interface{}, error) {
+	if depth > 256 {
+		return nil, fmt.Errorf("YAML value exceeds maximum nesting depth")
+	}
+	switch node.Kind {
+	case yaml.DocumentNode:
+		if len(node.Content) == 0 {
+			return nil, nil
+		}
+		return yamlToDict(node.Content[0], depth+1)
+
+	case yaml.AliasNode:
+		if node.Alias == nil {
+			return nil, fmt.Errorf("unresolved YAML alias %q", node.Value)
+		}
+		return yamlToDict(node.Alias, depth+1)
+
+	case yaml.MappingNode:
 		res := ordereddict.NewDict()
-		for _, v := range t {
-			// We require keys to be strings since this is a JSON
-			// requirement.
-			key, ok := v.Key.(string)
-			if !ok {
-				continue
-			}
-
-			res.Set(key, yamlToDict(v.Value))
+		if err := res.UnmarshalYAML(node); err != nil {
+			return nil, err
 		}
-		return res
+		return res, nil
 
-	case []interface{}:
+	case yaml.SequenceNode:
 		res := []interface{}{}
-		for _, v := range t {
-			res = append(res, yamlToDict(v))
+		for _, child := range node.Content {
+			value, err := yamlToDict(child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			res = append(res, value)
 		}
-		return res
+		return res, nil
 
 	default:
-		return item
+		var result interface{}
+		err := node.Load(&result, yaml.WithV2Defaults())
+		return result, err
 	}
 }
 

@@ -173,6 +173,12 @@ func (self *ResultSetWriterImpl) WriteCompressedJSONL(
 		return utils.MemoryError
 	}
 
+	// This is not reasonable - just reject it.
+	if byte_offset > constants.MAX_FILE_SIZE ||
+		uncompressed_size > constants.MAX_FILE_SIZE {
+		return utils.MemoryError
+	}
+
 	// Sync the index with the current buffers.
 	self.Flush()
 
@@ -289,7 +295,8 @@ func (self ResultSetFactory) NewResultSetWriter(
 	}
 
 	// Call the completion when both files are done.
-	completer := utils.NewCompleter(completion)
+	completer, closer := utils.NewCompleter(completion)
+	defer closer()
 
 	fd, err := file_store_factory.WriteFileWithCompletion(
 		log_path, completer.GetCompletionFunc())
@@ -330,8 +337,9 @@ func (self ResultSetFactory) NewResultSetWriter(
 
 // A ResultSetReader can produce rows from a result set.
 type ResultSetReaderImpl struct {
-	total_rows int64
-	mtime      time.Time
+	total_rows                         int64
+	compressed_size, uncompressed_size int64
+	mtime                              time.Time
 
 	fd       api.FileReader
 	idx_fd   api.FileReader
@@ -366,7 +374,7 @@ func (self *ResultSetReaderImpl) SeekToRow(start int64) error {
 
 	if self.idx_fd == nil {
 		// There is no index file, we fallback to reading slowly
-		reader := bufio.NewReader(self.fd)
+		reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 		for i := int64(0); i < start; i++ {
 			_, err := reader.ReadBytes('\n')
 			if err != nil {
@@ -405,7 +413,7 @@ func (self *ResultSetReaderImpl) SeekToRow(start int64) error {
 
 	// Consume rows from the start of the blob to reach our
 	// desired row count.
-	reader := bufio.NewReader(self.fd)
+	reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 	for i := int64(0); i < row_count; i++ {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
@@ -426,7 +434,7 @@ func (self *ResultSetReaderImpl) Rows(ctx context.Context) <-chan *ordereddict.D
 	go func() {
 		defer close(output)
 
-		reader := bufio.NewReader(self.fd)
+		reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 		for {
 			row_data, err := reader.ReadBytes('\n')
 			if err != nil && err != io.EOF {
@@ -462,7 +470,7 @@ func (self *ResultSetReaderImpl) Rows(ctx context.Context) <-chan *ordereddict.D
 
 				// Make a new private buffer so as not to disturb the
 				// original buffer.
-				reader := bufio.NewReader(self.fd)
+				reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 				row_data, err = reader.ReadBytes('\n')
 				if err != nil {
 					return
@@ -513,7 +521,7 @@ func (self *ResultSetReaderImpl) JSON(ctx context.Context) (<-chan []byte, error
 	go func() {
 		defer close(output)
 
-		reader := bufio.NewReader(self.fd)
+		reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 		for {
 			row_data, err := reader.ReadBytes('\n')
 			if err != nil {
@@ -552,6 +560,15 @@ func (self *ResultSetReaderImpl) Close() {
 	}
 }
 
+func (self *ResultSetReaderImpl) Stats() result_sets.ResultSetStat {
+	return result_sets.ResultSetStat{
+		Rows:             self.total_rows,
+		ModTime:          self.mtime,
+		CompressedSize:   self.compressed_size,
+		UncompressedSize: self.uncompressed_size,
+	}
+}
+
 type NullReader struct {
 	*bytes.Reader
 	pathSpec_ api.FSPathSpec
@@ -566,7 +583,7 @@ func (self NullReader) Close() error {
 }
 
 func (self NullReader) Stat() (api.FileInfo, error) {
-	return nil, errors.New("Not found")
+	return nil, utils.Wrap(utils.NotFoundError, "Not found")
 }
 
 func (self ResultSetFactory) DeleteResultSet(
@@ -642,12 +659,25 @@ func (self ResultSetFactory) NewResultSetReader(
 		}
 	}
 
+	fd_stat, err := fd.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	compressed_size := fd_stat.Size()
+	compressed_fd, ok := fd_stat.(api.CompressedFileInfo)
+	if ok {
+		compressed_size = compressed_fd.RawSize()
+	}
+
 	return &ResultSetReaderImpl{
-		total_rows: total_rows,
-		mtime:      mtime,
-		fd:         fd,
-		idx_fd:     idx_fd,
-		log_path:   log_path,
+		total_rows:        total_rows,
+		uncompressed_size: fd_stat.Size(),
+		compressed_size:   compressed_size,
+		mtime:             mtime,
+		fd:                fd,
+		idx_fd:            idx_fd,
+		log_path:          log_path,
 	}, nil
 }
 

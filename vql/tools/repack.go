@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
@@ -31,7 +32,6 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/file_store/csv"
 	"www.velocidex.com/golang/velociraptor/json"
-	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/third_party/zip"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -98,7 +98,7 @@ func (self RepackFunction) Call(ctx context.Context,
 		}
 
 		// Make sure we are allowed to write there.
-		err = file.CheckPath(arg.DestFilename)
+		arg.DestFilename, err = file.CheckPath(arg.DestFilename)
 		if err != nil {
 			scope.Log("ERROR:client_repack: %v", err)
 			return vfilter.Null{}
@@ -196,7 +196,7 @@ func (self RepackFunction) Call(ctx context.Context,
 
 	// Write to a local file.
 	if arg.DestFilename != "" {
-		err = file.CheckPath(arg.DestFilename)
+		arg.DestFilename, err = file.CheckPath(arg.DestFilename)
 		if err != nil {
 			return err
 		}
@@ -265,21 +265,9 @@ func ReadExeFile(
 		return nil, err
 	}
 
-	tool, err := inventory.GetToolInfo(
-		ctx, config_obj, target_tool, version)
-	if err != nil {
-		return nil, err
-	}
-
 	// The path is determined by the org specific inventory manager,
 	// but must be opened using the root orgs filestore.
-	path_manager := paths.NewInventoryPathManager(config_obj, tool)
-	pathspec, file_store_factory, err := path_manager.Path()
-	if err != nil {
-		return nil, err
-	}
-
-	fd, err := file_store_factory.ReadFile(pathspec)
+	fd, err := inventory.ReadTool(ctx, config_obj, target_tool, version)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +285,7 @@ func ReadExeFile(
 	// it. TODO: Can we do this in a more efficient way?
 	exe_bytes := make([]byte, s.Size())
 	n, err := fd.Read(exe_bytes)
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return nil, err
 	}
 
@@ -526,14 +514,7 @@ func AppendBinaries(
 
 		scope.Log("Adding binary %v", tool.Name)
 
-		// Try to open the tool directly from the filestore
-		path_manager := paths.NewInventoryPathManager(config_obj, tool)
-		pathspec, file_store_factory, err := path_manager.Path()
-		if err != nil {
-			return nil, err
-		}
-
-		fd, err := file_store_factory.ReadFile(pathspec)
+		fd, err := inventory.ReadTool(ctx, config_obj, name, version)
 		if err != nil {
 			return nil, err
 		}

@@ -50,12 +50,9 @@ import (
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
-	"www.velocidex.com/golang/velociraptor/file_store/api"
-	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/logging"
-	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/server"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -125,7 +122,7 @@ func (self *ApiServer) CollectArtifact(
 	request := &flows_proto.ArtifactCollectorArgs{
 		ClientId: in.ClientId,
 
-		// Flow id may be specified to relaucnh a collection.
+		// Flow id may be specified to relaunch a collection.
 		FlowId:          in.FlowId,
 		Artifacts:       in.Artifacts,
 		Specs:           in.Specs,
@@ -158,6 +155,12 @@ func (self *ApiServer) CollectArtifact(
 	launcher, err := services.GetLauncher(org_config_obj)
 	if err != nil {
 		return nil, Status(self.verbose, err)
+	}
+
+	// Allow a custom artifact to override the specified artifacts.
+	if in.AllowCustomOverrides {
+		ModifyRequestForCustomArtifacts(
+			ctx, org_config_obj, repository, request)
 	}
 
 	flow_id, err := launcher.ScheduleArtifactCollection(
@@ -275,10 +278,10 @@ func (self *ApiServer) LabelClients(
 	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
 	if !perm || err != nil {
 		return &api_proto.APIResponse{
-				Error:        true,
-				ErrorMessage: "Permission Denied",
-			}, status.Error(codes.PermissionDenied,
-				"User is not allowed to label clients.")
+			Error:        true,
+			ErrorMessage: "Permission Denied",
+		}, status.Error(codes.PermissionDenied,
+			"User is not allowed to label clients.")
 	}
 
 	labeler := services.GetLabeler(org_config_obj)
@@ -354,11 +357,23 @@ func (self *ApiServer) GetFlowDetails(
 		return nil, Status(self.verbose, err)
 	}
 	result, err := launcher.GetFlowDetails(
-		ctx, org_config_obj, services.GetFlowOptions{Downloads: true},
+		ctx, org_config_obj, services.GetFlowOptions{
+			Request:   in.IncludeFullRequest || in.IncludeTruncatedRequest,
+			Downloads: true,
+		},
 		in.ClientId, in.FlowId)
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
+
+	// Truncate the parameters
+	if in.IncludeTruncatedRequest && result.Context != nil {
+		truncateRequestArgs(result.Context)
+		for _, previouse_request := range result.Context.PreviousFlows {
+			truncateRequestArgs(previouse_request)
+		}
+	}
+
 	return result, nil
 }
 
@@ -386,8 +401,28 @@ func (self *ApiServer) GetFlowRequests(
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
-	result, err := launcher.Storage().GetFlowRequests(
+
+	result, err := launcher.Storage().GetFlowTasks(
 		ctx, org_config_obj, in.ClientId, in.FlowId, in.Offset, in.Count)
+	if err != nil {
+		return nil, Status(self.verbose, err)
+	}
+
+	if in.IncludeTruncatedRequest {
+		for _, item := range result.Items {
+			if item.FlowRequest == nil {
+				continue
+			}
+			for _, action := range item.FlowRequest.VQLClientActions {
+				for _, env := range action.Env {
+					if len(env.Value) > constants.MAX_ENV_TRUNCATE_LIMIT {
+						env.Value = env.Value[:constants.MAX_ENV_TRUNCATE_LIMIT] + " ..."
+					}
+				}
+			}
+		}
+	}
+
 	return result, Status(self.verbose, err)
 }
 
@@ -580,68 +615,6 @@ func (self *ApiServer) VFSRefreshDirectory(
 	return result, Status(self.verbose, err)
 }
 
-func (self *ApiServer) VFSGetBuffer(
-	ctx context.Context,
-	in *api_proto.VFSFileBuffer) (
-	*api_proto.VFSFileBuffer, error) {
-
-	defer Instrument("VFSGetBuffer")()
-
-	users := services.GetUserManager()
-	user_record, org_config_obj, err := users.GetUserFromContext(ctx)
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-
-	// The user may request to download a buffer from any org.
-	if !utils.CompareOrgIds(org_config_obj.OrgId, in.OrgId) {
-		org_manager, err := services.GetOrgManager()
-		if err != nil {
-			return nil, Status(self.verbose, err)
-		}
-
-		org_config_obj, err = org_manager.GetOrgConfig(in.OrgId)
-		if err != nil {
-			return nil, Status(self.verbose, err)
-		}
-	}
-
-	principal := user_record.Name
-
-	// Make sure the principal has permission in the org.
-	permissions := acls.READ_RESULTS
-	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
-	if !perm || err != nil {
-		return nil, PermissionDenied(err,
-			"User is not allowed to view the VFS.")
-	}
-
-	// If a client id is specified, the path is relative to the
-	// client's storage directory, otherwise it is relative to the
-	// root of the filestore.
-	var pathspec api.FSPathSpec
-	if in.ClientId != "" {
-		pathspec = paths.NewClientPathManager(
-			in.ClientId).FSItem(in.Components)
-
-	} else if len(in.Components) > 0 {
-		pathspec = path_specs.FromGenericComponentList(in.Components)
-
-	} else {
-		return nil, status.Error(codes.InvalidArgument,
-			"Invalid pathspec")
-	}
-
-	padding := true
-	if in.Padding != nil {
-		padding = *in.Padding
-	}
-
-	result, err := vfsGetBuffer(org_config_obj, in.ClientId, pathspec, in.Offset, in.Length, padding)
-
-	return result, Status(self.verbose, err)
-}
-
 func (self *ApiServer) GetTable(
 	ctx context.Context,
 	in *api_proto.GetTableRequest) (*api_proto.GetTableResponse, error) {
@@ -664,7 +637,9 @@ func (self *ApiServer) GetTable(
 
 	result, err := tables.GetTable(ctx, org_config_obj, in, principal)
 	if err != nil {
-		return nil, Status(self.verbose, err)
+		return &api_proto.GetTableResponse{
+			Error: utils.MakeError(err),
+		}, nil
 	}
 
 	return result, nil
@@ -791,11 +766,20 @@ func (self *ApiServer) SetArtifactFile(
 		// report the errors and warnings
 		if len(state.Errors) != 0 || len(state.Warnings) != 0 {
 			res := &api_proto.SetArtifactResponse{
-				Error:    true,
-				Warnings: state.Warnings,
+				Error: true,
 			}
 
-			res.Errors = append(res.Errors, state.Errors...)
+			for _, w := range state.Warnings {
+				res.Warnings = append(res.Warnings, w.Error())
+				res.VerifierWarnings = append(
+					res.VerifierWarnings, w.AsProto())
+			}
+
+			for _, e := range state.Errors {
+				res.Errors = append(res.Errors, e.Error())
+				res.VerifierErrors = append(
+					res.VerifierErrors, e.AsProto())
+			}
 
 			return res, nil
 		}
@@ -881,19 +865,31 @@ func (self *ApiServer) Query(
 		}
 	}
 
-	// Check that the principal is allowed to issue queries.
-	permissions := acls.ANY_QUERY
-	ok, err := services.CheckAccess(org_config_obj, principal, permissions)
-	if err != nil {
-		return status.Error(codes.PermissionDenied,
-			fmt.Sprintf("User %v is not allowed to run queries.",
-				principal))
-	}
+	// Check if the caller can impersonate another user
+	if in.Principal != "" && in.Principal != principal {
+		ok, err := services.CheckAccess(
+			org_config_obj, principal, acls.IMPERSONATION, acls.API_QUERY)
+		if !ok || err != nil {
+			return status.Error(codes.PermissionDenied,
+				fmt.Sprintf("User %v is not allowed to impersonate %v.",
+					principal, in.Principal))
+		}
 
-	if !ok {
-		return status.Error(codes.PermissionDenied, fmt.Sprintf(
-			"Permission denied: User %v requires permission %v to run queries",
-			principal, permissions))
+		// Allow the impersonation
+		principal = in.Principal
+		in.Principal = ""
+
+	} else {
+
+		// Check that the principal is allowed to issue queries.
+		permissions := acls.API_QUERY
+		ok, err := services.CheckAccess(org_config_obj, principal, permissions)
+		if err != nil || !ok {
+
+			return status.Error(codes.PermissionDenied,
+				fmt.Sprintf("Permission denied: User %v requires permission %v to run queries",
+					principal, permissions))
+		}
 	}
 
 	peer, ok := peer.FromContext(stream.Context())
@@ -1184,15 +1180,19 @@ func startAPIServer(
 	tls_config.ClientCAs = CA_Pool
 
 	creds := credentials.NewTLS(tls_config)
+	opts := []grpc.ServerOption{grpc.Creds(creds)}
+	if len(config_obj.GUI.RedirectedOrgs) > 0 {
+		opts = append(opts, grpc.UnaryInterceptor(ProxyInterceptor))
+	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	grpcServer := grpc.NewServer(opts...)
 	api_proto.RegisterAPIServer(
 		grpcServer,
 		&ApiServer{
 			server_obj:         server_obj,
 			verbose:            config_obj.Verbose,
 			ca_pool:            CA_Pool,
-			api_client_factory: grpc_client.GRPCAPIClient{},
+			api_client_factory: grpc_client.Factory,
 			wg:                 wg,
 		},
 	)

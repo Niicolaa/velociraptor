@@ -107,12 +107,25 @@ Output: [
     "creator": "VelociraptorServer",
     "user_data": "",
     "client_id": "C.123NewClient",
-    "flow_id": "",
+    "flow_id": "F.01",
     "urgent": false,
+    "summary": false,
     "artifacts": [
      "Windows.Network.Netstat"
     ],
-    "specs": [],
+    "specs": [
+     {
+      "artifact": "Windows.Network.Netstat",
+      "parameters": {
+       "env": []
+      },
+      "cpu_limit": 0,
+      "max_batch_wait": 0,
+      "max_batch_rows": 0,
+      "max_batch_rows_buffer": 0,
+      "timeout": 0
+     }
+    ],
     "cpu_limit": 0,
     "iops_limit": 0,
     "progress_timeout": 0,
@@ -124,6 +137,7 @@ Output: [
     "allow_custom_overrides": false,
     "log_batch_time": 0,
     "compiled_collector_args": [],
+    "DoNotSchedule": false,
     "ops_per_second": 0
    }
   }
@@ -177,6 +191,26 @@ Output: [
    "Foo": "Bar",
    "IntConvertedToString": "5",
    "AnotherItem": "Hello"
+  }
+ }
+]
+
+# Test atomic modification
+Query: SELECT client_set_metadata(client_id=ClientId, modify="x=>x + dict(A=1)") FROM scope()
+Output: [
+ {
+  "client_set_metadata(client_id=ClientId, modify=\"x=\u003ex + dict(A=1)\")": true
+ }
+]
+
+Query: SELECT client_metadata(client_id=ClientId) FROM scope()
+Output: [
+ {
+  "client_metadata(client_id=ClientId)": {
+   "Foo": "Bar",
+   "IntConvertedToString": "5",
+   "AnotherItem": "Hello",
+   "A": "1"
   }
  }
 ]

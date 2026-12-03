@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/Velocidex/ordereddict"
+	"github.com/dustin/go-humanize"
 	ntfs "www.velocidex.com/golang/go-ntfs/parser"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/accessors/ntfs/readers"
@@ -24,8 +25,13 @@ type CarveUSNPluginArgs struct {
 	Accessor      string            `vfilter:"optional,field=accessor,doc=The accessor to use."`
 	MFTFilename   *accessors.OSPath `vfilter:"optional,field=mft_filename,doc=A path to a raw $MFT file to use for path resolution."`
 	USNFilename   *accessors.OSPath `vfilter:"optional,field=usn_filename,doc=A path to a raw USN file to carve. If not provided we carve the image file or the device."`
+	Start         uint64            `vfilter:"optional,field=start,doc=Starting offset."`
+	Length        uint64            `vfilter:"optional,field=length,doc=How long to scan for."`
 
 	disable_full_path_resolution bool
+
+	// The opened usn_filename, closed when the plugin is done.
+	usn_fd io.Closer
 }
 
 func (self *CarveUSNPluginArgs) GetStreams(scope types.Scope) (
@@ -47,6 +53,8 @@ func (self *CarveUSNPluginArgs) GetStreams(scope types.Scope) (
 			return nil, nil, 0, err
 		}
 
+		// Carve the whole device.
+		usn_stream = ntfs_ctx.DiskReader
 		mft_source = self.Device
 		usn_source = self.Device
 
@@ -72,6 +80,8 @@ func (self *CarveUSNPluginArgs) GetStreams(scope types.Scope) (
 			return nil, nil, 0, err
 		}
 
+		// Carve the whole image.
+		usn_stream = ntfs_ctx.DiskReader
 		mft_source = self.ImageFilename
 		usn_source = self.ImageFilename
 
@@ -92,46 +102,31 @@ func (self *CarveUSNPluginArgs) GetStreams(scope types.Scope) (
 
 		mft_source = self.MFTFilename
 
-		// The USN stream to carve may be given as a separate file.
-	} else if self.USNFilename != nil && len(self.USNFilename.Components) > 0 {
-		accessor, err := accessors.GetAccessor(self.Accessor, scope)
+		// The USN stream to carve is given as a separate file.
+		usn_stream, size, err = self.openUSNFile(scope)
 		if err != nil {
 			return nil, nil, 0, err
 		}
-
-		stat, err := accessor.LstatWithOSPath(self.USNFilename)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-
-		size = stat.Size()
-
-		usn_stream_fd, err := accessor.OpenWithOSPath(self.USNFilename)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-
-		usn_stream = utils.MakeReaderAtter(usn_stream_fd)
 		usn_source = self.USNFilename
 
-		// Otherwise we carve the disk from the ntfs context.
-
-		// Failing this we add an empty MFT - this helps to resolve
-		// some names in the case of just a USN journal $J dump.
-	} else {
-		ntfs_ctx = ntfs.GetNTFSContextFromRawMFT(
-			bytes.NewReader(nil), 0x200, 0x200)
-
-		if self.USNFilename == nil || len(self.USNFilename.Components) == 0 {
-			return nil, nil, 0,
-				errors.New("Must specify usn_filename when not mft source is specified.")
+		// Only a USN journal ($J dump) is given. We add an empty MFT
+		// - this helps to resolve some names.
+	} else if self.USNFilename != nil && len(self.USNFilename.Components) > 0 {
+		usn_stream, size, err = self.openUSNFile(scope)
+		if err != nil {
+			return nil, nil, 0, err
 		}
+		usn_source = self.USNFilename
 
+		options := readers.GetScopeOptions(scope)
+		ntfs_ctx = ntfs.GetNTFSContextFromRawMFT(
+			bytes.NewReader(nil), 0x200, 0x200, options)
 		mft_source = accessors.MustNewGenericOSPath("")
 		self.disable_full_path_resolution = true
 
-		usn_stream = ntfs_ctx.DiskReader
-		usn_source = mft_source
+	} else {
+		return nil, nil, 0, errors.New(
+			"one of device, image_filename, mft_filename or usn_filename is required")
 	}
 
 	if size == 0 && ntfs_ctx.Boot != nil {
@@ -142,6 +137,28 @@ func (self *CarveUSNPluginArgs) GetStreams(scope types.Scope) (
 		usn_source, size, mft_source)
 
 	return ntfs_ctx, usn_stream, size, nil
+}
+
+// openUSNFile opens usn_filename with the requested accessor.
+func (self *CarveUSNPluginArgs) openUSNFile(scope types.Scope) (
+	io.ReaderAt, int64, error) {
+	accessor, err := accessors.GetAccessor(self.Accessor, scope)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	stat, err := accessor.LstatWithOSPath(self.USNFilename)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	fd, err := accessor.OpenWithOSPath(self.USNFilename)
+	if err != nil {
+		return nil, 0, err
+	}
+	self.usn_fd = fd
+
+	return utils.MakeReaderAtter(fd), stat.Size(), nil
 }
 
 type CarveUSNPlugin struct{}
@@ -164,12 +181,29 @@ func (self CarveUSNPlugin) Call(
 			return
 		}
 
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("carve_usn: %v", err)
+			return
+		}
+
 		ntfs_ctx, usn_stream, size, err := arg.GetStreams(scope)
 		if err != nil {
 			scope.Log("carve_usn: %v", err)
 			return
 		}
 		defer ntfs_ctx.Close()
+
+		if arg.usn_fd != nil {
+			defer arg.usn_fd.Close()
+		}
+
+		// Stop short if required
+		if arg.Length > 0 {
+			size = int64(arg.Length)
+			scope.Log("carve_usn: carving length %v",
+				humanize.Bytes(uint64(size)))
+		}
 
 		options := readers.GetScopeOptions(scope)
 		if arg.Device != nil {
@@ -180,7 +214,8 @@ func (self CarveUSNPlugin) Call(
 		}
 		ntfs_ctx.SetOptions(options)
 
-		for item := range ntfs.CarveUSN(ctx, ntfs_ctx, usn_stream, size) {
+		for item := range ntfs.CarveUSN(
+			ctx, ntfs_ctx, usn_stream, int64(arg.Start), size) {
 			output_chan <- makeUSNRecord(item.USN_RECORD).Set("DiskOffset", item.DiskOffset)
 		}
 	}()
@@ -193,7 +228,7 @@ func (self CarveUSNPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) 
 		Name:     "carve_usn",
 		Doc:      "Carve for the USN journal entries from a device.",
 		ArgType:  type_map.AddType(scope, &CarveUSNPluginArgs{}),
-		Version:  2,
+		Version:  3,
 		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }

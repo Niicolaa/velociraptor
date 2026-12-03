@@ -2,6 +2,9 @@ package client_info_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +15,7 @@ import (
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	"www.velocidex.com/golang/velociraptor/paths"
@@ -19,8 +23,10 @@ import (
 	"www.velocidex.com/golang/velociraptor/services/client_info"
 	"www.velocidex.com/golang/velociraptor/services/indexing"
 	"www.velocidex.com/golang/velociraptor/services/journal"
+	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
+	"www.velocidex.com/golang/vfilter"
 
 	_ "www.velocidex.com/golang/velociraptor/result_sets/timed"
 )
@@ -50,7 +56,7 @@ name: Server.Internal.MetadataModifications
 type: SERVER_EVENT
 `, `
 name: Server.Audit.Logs
-type: INTERNAL
+type: SERVER_EVENT
 `, `
 name: Client.Test
 type: CLIENT
@@ -60,7 +66,7 @@ sources:
 
 	// Create a client in the datastore so we can test initializing
 	// client info manager from legacy datastore records.
-	self.client_id = "C.1234"
+	self.client_id = fmt.Sprintf("C.1234%d", utils.GetId())
 	db, err := datastore.GetDB(self.ConfigObj)
 	assert.NoError(self.T(), err)
 
@@ -69,10 +75,40 @@ sources:
 		ClientId: self.client_id,
 		Hostname: "Hostname",
 	}
-	err = db.SetSubject(self.ConfigObj, client_path_manager.Path(), client_info)
+	err = db.SetSubject(self.ConfigObj,
+		client_path_manager.Path(), client_info)
 	assert.NoError(self.T(), err)
 
 	self.TestSuite.SetupTest()
+
+	// Wait until the client is loaded.
+	client_info_manager, err := services.GetClientInfoManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	vtesting.WaitUntil(2*time.Second, self.T(), func() bool {
+		_, err := client_info_manager.Get(self.Ctx, self.client_id)
+		return err == nil
+	})
+}
+
+func (self *ClientInfoTestSuite) TearDownTest() {
+	self.TestSuite.TearDownTest()
+
+	// The client info manager saves a snapshot from a background
+	// goroutine when it shuts down. Wait for it here, otherwise it
+	// can land in the next test's fresh file store just before that
+	// test's manager loads, and the next test sees stale clients.
+	done := make(chan bool)
+	go func() {
+		self.Wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		self.T().Fatalf("Timed out waiting for services to exit")
+	}
 }
 
 func (self *ClientInfoTestSuite) TestClientInfoModify() {
@@ -113,8 +149,8 @@ func (self *ClientInfoTestSuite) TestClientInfoModify() {
 	assert.NoError(self.T(), err)
 
 	info, err = client_info_manager.Get(self.Ctx, "C.DOESNOTEXIT")
-	assert.NoError(self.T(), err)
-	assert.Equal(self.T(), info.Ping, uint64(20))
+	assert.Error(self.T(), err)
+	assert.ErrorContains(self.T(), err, "not known in this org")
 }
 
 func (self *ClientInfoTestSuite) TestClientInfo() {
@@ -183,6 +219,44 @@ func (self *ClientInfoTestSuite) TestMasterMinion() {
 	})
 }
 
+// The server is not a real client and has no client record, but it
+// can still carry metadata (server_metadata()/server_set_metadata()).
+func (self *ClientInfoTestSuite) TestServerMetadata() {
+	client_info_manager, err := services.GetClientInfoManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	server_id := constants.VELOCIRAPTOR_SERVER_CLIENT_ID
+
+	err = client_info_manager.SetMetadata(self.Ctx, server_id,
+		ordereddict.NewDict().
+			Set("dept", "lawyers").
+			Set("Field", "Value"),
+		"admin")
+	assert.NoError(self.T(), err)
+
+	metadata, err := client_info_manager.GetMetadata(self.Ctx, server_id)
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), 2, metadata.Len())
+
+	field, _ := metadata.Get("Field")
+	assert.Equal(self.T(), "Value", field)
+
+	// Modifying the metadata atomically should work too.
+	err = client_info_manager.ModifyMetadata(self.Ctx, self.ConfigObj,
+		server_id, "admin",
+		func(md *ordereddict.Dict) (*ordereddict.Dict, error) {
+			md.Set("Field", "Other")
+			return md, nil
+		})
+	assert.NoError(self.T(), err)
+
+	metadata, err = client_info_manager.GetMetadata(self.Ctx, server_id)
+	assert.NoError(self.T(), err)
+
+	field, _ = metadata.Get("Field")
+	assert.Equal(self.T(), "Other", field)
+}
+
 func (self *ClientInfoTestSuite) TestMetadataIndex() {
 	sub_ctx, cancel := context.WithCancel(self.Ctx)
 	defer cancel()
@@ -198,7 +272,10 @@ func (self *ClientInfoTestSuite) TestMetadataIndex() {
 	// Add some metadata to the client record.
 	err = client_info_manager.SetMetadata(self.Ctx, self.client_id,
 		ordereddict.NewDict().
-			Set("dept", "lawyers").Set("Field", "Value"), "admin")
+			Set("dept", "lawyers").
+			Set("Field", "Value").
+			Set("AnotherField", 23),
+		"admin")
 	assert.NoError(self.T(), err)
 
 	client_info_rec, err := client_info_manager.Get(sub_ctx, self.client_id)
@@ -211,9 +288,25 @@ func (self *ClientInfoTestSuite) TestMetadataIndex() {
 	metadata, err := client_info_manager.GetMetadata(self.Ctx, self.client_id)
 	assert.NoError(self.T(), err)
 
-	assert.Equal(self.T(), 2, metadata.Len())
+	assert.Equal(self.T(), 3, metadata.Len())
 	field, _ := metadata.Get("Field")
 	assert.Equal(self.T(), "Value", field)
+
+	field, _ = metadata.Get("AnotherField")
+	assert.Equal(self.T(), "23", field)
+
+	// Remove the field by setting a NULL
+	err = client_info_manager.SetMetadata(self.Ctx, self.client_id,
+		ordereddict.NewDict().
+			Set("AnotherField", &vfilter.Null{}), "admin")
+	assert.NoError(self.T(), err)
+
+	metadata, err = client_info_manager.GetMetadata(self.Ctx, self.client_id)
+	assert.NoError(self.T(), err)
+
+	assert.Equal(self.T(), 2, metadata.Len())
+	_, pres := metadata.Get("AnotherField")
+	assert.Equal(self.T(), pres, false)
 
 	// Now ensure that we can search on the field
 	indexer, err := services.GetIndexer(self.ConfigObj)
@@ -292,17 +385,52 @@ func (self *ClientInfoTestSuite) TestMetadataIndex() {
 		self.ConfigObj)
 	assert.NoError(self.T(), err)
 
-	response, err = new_indexer.SearchClients(self.Ctx, self.ConfigObj,
-		&api_proto.SearchClientsRequest{
-			Limit:    100,
-			Query:    "dept:",
-			NameOnly: true,
-		}, "admin")
-	assert.NoError(self.T(), err)
+	vtesting.WaitUntil(2*time.Second, self.T(), func() bool {
+		response, err = new_indexer.SearchClients(self.Ctx, self.ConfigObj,
+			&api_proto.SearchClientsRequest{
+				Limit:    100,
+				Query:    "dept:",
+				NameOnly: true,
+			}, "admin")
+		assert.NoError(self.T(), err)
+
+		return len(response.Names) == 1
+	})
 
 	// We should be able to search for the metadata record.
 	assert.Equal(self.T(), 1, len(response.Names))
 	assert.Equal(self.T(), "dept:accountants", response.Names[0])
+}
+
+func (self *ClientInfoTestSuite) TestClientInfoHelpers() {
+	// Non existent clients should return utils.NotFoundError
+	_, err := services.GetClientInfoItem(self.Ctx, self.ConfigObj, "C.NoSuchId",
+		func(record *actions_proto.ClientInfo) (interface{}, error) {
+			return 1, nil
+		})
+	assert.Error(self.T(), err)
+	assert.True(self.T(), errors.Is(err, utils.NotFoundError))
+
+	// The callback can return anything
+	res, err := services.GetClientInfoItem(self.Ctx, self.ConfigObj, self.client_id,
+		func(record *actions_proto.ClientInfo) (interface{}, error) {
+			return 1, nil
+		})
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), 1, res)
+
+	hostname, err := services.GetClientInfoItemString(self.Ctx, self.ConfigObj, self.client_id,
+		func(record *actions_proto.ClientInfo) (string, error) {
+			return record.Hostname, nil
+		})
+
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), "Hostname", hostname)
+
+}
+
+func (self *ClientInfoTestSuite) cleanFixture(in []byte) []byte {
+	return []byte(strings.ReplaceAll(string(in), self.client_id, "<cliendid>"))
 }
 
 func TestClientInfoService(t *testing.T) {

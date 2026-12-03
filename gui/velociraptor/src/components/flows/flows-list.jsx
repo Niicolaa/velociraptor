@@ -149,7 +149,11 @@ export class SaveCollectionDialog extends React.PureComponent {
 
     startSaveFlow = () => {
         let client_id = this.props.client && this.props.client.client_id;
-        let specs = this.props.flow.request.specs;
+        let flow_id = this.props.flow && this.props.flow.session_id;
+        if (!client_id || !flow_id) {
+            return;
+        }
+
         let type = "CLIENT";
         if (client_id==="server") {
             type = "SERVER";
@@ -159,7 +163,8 @@ export class SaveCollectionDialog extends React.PureComponent {
         runArtifact("server",   // This collection happens on the server.
                     "Server.Utils.SaveFavoriteFlow",
                     {
-                        Specs: JSON.stringify(specs),
+                        FlowId: flow_id,
+                        ClientId: client_id,
                         Name: this.state.name,
                         Description: this.state.description,
                         Type: type,
@@ -242,40 +247,7 @@ class FlowsList extends React.Component {
     componentDidMount = () => {
         this.source = CancelToken.source();
         this.interval = setInterval(this.incrementVersion, POLL_TIME);
-
-        let action = this.props.match && this.props.match.params &&
-            this.props.match.params.flow_id;
-
-        let client_id = this.props.match && this.props.match.params &&
-            this.props.match.params.client_id;
-
-        let name = this.props.match && this.props.match.params &&
-            this.props.match.params.tab;
-
-        if (_.isUndefined(client_id)) {
-            client_id = "server";
-        }
-
-        if (action === "new") {
-            // Special handling for the offline collector builder.
-            if (name==="Server.Utils.CreateCollector") {
-                this.setState({showOfflineWizard: true});
-                return;
-            }
-
-            let initial_flow = {
-                request: {
-                    client_id: client_id,
-                    artifacts: [name],
-                },
-            };
-            this.setState({
-                showNewFromRouterWizard: true,
-                client_id: client_id,
-                initial_flow: initial_flow,
-            });
-            this.props.history.push("/collected/" + client_id);
-        }
+        this.setStateFromRouter();
     }
 
     componentWillUnmount() {
@@ -293,9 +265,70 @@ class FlowsList extends React.Component {
             prevProps.selected_flow.session_id;
 
         if(selected_flow != prev_selection) {
-            return true;
+            this.setStateFromRouter();
         }
         return false;
+    }
+
+    setStateFromRouter = ()=>{
+        let action = this.props.match && this.props.match.params &&
+            this.props.match.params.flow_id;
+
+        let client_id = this.props.match && this.props.match.params &&
+            this.props.match.params.client_id;
+
+        let name = this.props.match && this.props.match.params &&
+            this.props.match.params.tab;
+
+        if (_.isUndefined(client_id)) {
+            client_id = "server";
+        }
+
+        if (action === "new") {
+            // Special handling for the offline collector builder.
+            if(name==="Server.Utils.CreateCollector") {
+                this.setState({showOfflineWizard: true});
+                return;
+            }
+
+            let params_json = this.props.match && this.props.match.params &&
+                this.props.match.params.params_json;
+            let flow_params = {};
+
+            if(params_json) {
+                try {
+                    flow_params = JSON.parse(
+                        decodeURIComponent(params_json));
+                } catch(e) {
+                    console.log("Error parsing params_json ", e, params_json);
+                };
+            }
+
+            let specs = flow_params.specs || {};
+            if(_.isEmpty(specs)) {
+                specs[name] = {};
+            }
+
+            let env = _.map(specs[name], (v, k)=>{
+                return {key: k, value: str(v)};
+            });
+
+            // Create a fake flow so we can pretend to copy it.
+            let initial_flow = {
+                request: {
+                    client_id: client_id,
+                    artifacts: [name],
+                    specs: [{artifact: name, parameters: {env: env}}],
+                },
+            };
+
+            this.setState({
+                showNewFromRouterWizard: true,
+                client_id: client_id,
+                initial_flow: initial_flow,
+            });
+            this.props.history.push("/collected/" + client_id);
+        }
     }
 
     setCollectionRequest = (request) => {
@@ -348,25 +381,54 @@ class FlowsList extends React.Component {
         this.props.collapseToggle(SLIDE_STATES[next_slide].level);
     };
 
+    // Copying the collection needs to put the request into the
+    // GUI. If the request is too large, the flow can not be copied
+    // with the GUI (you can still use a notebook or the API).
     copyCollection = ()=> {
-        let selected_flows = this.props.selected_flow &&
-            this.props.selected_flow.artifacts_with_results;
+        // Get the full flow request so we can copy it into the
+        // GUI. The selected flow's parameters are truncated for
+        // display.
+        let flow_id = this.props.selected_flow &&
+            this.props.selected_flow.session_id;
+        let client_id = this.props.selected_flow &&
+            this.props.selected_flow.client_id;
 
-        // Special handling for offline collector
-        if (_.isEqual(selected_flows, ["Server.Utils.CreateCollector"])) {
-            let specs = this.props.selected_flow.request &&
-                this.props.selected_flow.request.specs;
+        if (!flow_id || !client_id) {
+            return;
+        }
 
-            if (!_.isArray(specs) || specs.length != 1) {
-                specs = [];
+        api.get("v1/GetFlowDetails", {
+            flow_id: flow_id,
+            client_id: client_id,
+            include_full_request: true,
+        }, this.source.token).then((response) => {
+            if (response.cancel) {
+                return;
+            };
+
+            let flow = response.data.context;
+            let selected_flows = flow && flow.artifacts_with_results;
+
+            // Special handling for offline collector
+            if (_.isEqual(selected_flows, ["Server.Utils.CreateCollector"])) {
+                let specs = flow.request && flow.request.specs;
+
+                if (!_.isArray(specs) || specs.length != 1) {
+                    specs = [];
+                }
+
+                this.setState({
+                    offlineSpecs: specs[0].parameters,
+                    showOfflineWizard: true});
+
+                return;
             }
 
             this.setState({
-                offlineSpecs: specs[0].parameters,
-                showOfflineWizard: true});
-        } else {
-            this.setState({showCopyWizard: true});
-        }
+                full_request: flow,
+                showCopyWizard: true,
+            });
+        });
     };
 
     render() {
@@ -454,7 +516,7 @@ class FlowsList extends React.Component {
               { this.state.showCopyWizard &&
                 <NewCollectionWizard
                   client={this.props.client}
-                  baseFlow={this.props.selected_flow}
+                  baseFlow={this.state.full_request}
                   onCancel={(e) => this.setState({showCopyWizard: false})}
                   onResolve={this.setCollectionRequest} />
               }
@@ -575,7 +637,7 @@ class FlowsList extends React.Component {
                               }}
                               variant="default">
                         <FontAwesomeIcon icon="user" />
-                        <span className="sr-only">{T("Show only my hunts")}</span>
+                        <span className="sr-only">{T("Show only my collections")}</span>
                       </Button>
                     </ToolTip>
                     :
@@ -586,7 +648,7 @@ class FlowsList extends React.Component {
                               }}
                               variant="default">
                         <FontAwesomeIcon icon="user-large-slash" />
-                        <span className="sr-only">{T("Show all hunts")}</span>
+                        <span className="sr-only">{T("Show all collections")}</span>
                       </Button>
                     </ToolTip>
                   }
@@ -806,4 +868,20 @@ export class SimpleFlowsList extends React.Component {
             </>
         );
     }
+};
+
+const str = x=>{
+    if(_.isNumber(x)) {
+        return x.toString();
+    }
+
+    if(_.isString(x)) {
+        return x;
+    };
+
+    if(_.isUndefined(x)) {
+        return x;
+    }
+
+    return JSON.stringify(x);
 };

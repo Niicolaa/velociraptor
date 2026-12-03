@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/third_party/cache"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -39,8 +40,13 @@ func (self *CompressedDirectoryReader) uncompressChunk(
 		return nil, io.EOF
 	}
 
+	uncompressed_length := chunk.UncompressedLength
+	if uncompressed_length > constants.MAX_MEMORY {
+		uncompressed_length = constants.MAX_MEMORY
+	}
+
 	uncompressed, err := utils.UncompressWithLimit(
-		context.Background(), compressed, chunk.UncompressedLength)
+		context.Background(), compressed, uncompressed_length)
 	if err != nil {
 		return nil, io.EOF
 	}
@@ -82,7 +88,7 @@ func (self *CompressedDirectoryReader) Read(buf []byte) (n int, err error) {
 
 	offset := 0
 	for {
-		if offset >= len(buf) {
+		if offset >= len(buf) || offset < 0 {
 			break
 		}
 
@@ -95,7 +101,7 @@ func (self *CompressedDirectoryReader) Read(buf []byte) (n int, err error) {
 		self.offset += int64(n)
 	}
 
-	if offset == 0 {
+	if offset <= 0 {
 		return 0, io.EOF
 	}
 
@@ -126,8 +132,10 @@ func (self *CompressedDirectoryReader) Stat() (api.FileInfo, error) {
 	}
 
 	return &SizeWrapper{
-		FileInfo: res,
-		size:     self.chunkIndex.FileSize(),
+		FileInfo:        res,
+		compressed_size: res.Size(),
+		// This is the uncompressed size.
+		size: self.chunkIndex.FileSize(),
 	}, nil
 }
 
@@ -137,9 +145,14 @@ func (self *CompressedDirectoryReader) Close() error {
 
 type SizeWrapper struct {
 	api.FileInfo
-	size int64
+	size            int64
+	compressed_size int64
 }
 
 func (self *SizeWrapper) Size() int64 {
 	return self.size
+}
+
+func (self *SizeWrapper) RawSize() int64 {
+	return self.compressed_size
 }

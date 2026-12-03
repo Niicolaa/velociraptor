@@ -42,15 +42,6 @@ func (self FlowPathManager) Path() api.DSPathSpec {
 		SetTag("FlowContext")
 }
 
-// Store the last update of the flow both in the flow itself, and an
-// external file. The real update is the latest of either.
-func (self FlowPathManager) Ping() api.DSPathSpec {
-	return CLIENTS_ROOT.AddChild(self.client_id,
-		"collections", self.flow_id, "ping").
-		SetType(api.PATH_TYPE_DATASTORE_JSON).
-		SetTag("FlowPing")
-}
-
 func (self FlowPathManager) ContainerPath() api.DSPathSpec {
 	return CLIENTS_ROOT.AddChild(self.client_id, "collections")
 }
@@ -70,12 +61,6 @@ func (self FlowPathManager) Log() api.FSPathSpec {
 		SetType(api.PATH_TYPE_FILESTORE_JSON)
 }
 
-func (self FlowPathManager) LogLegacy() api.FSPathSpec {
-	return self.Path().AddChild("logs").
-		AsFilestorePath().
-		SetType(api.PATH_TYPE_FILESTORE_ANY)
-}
-
 func (self FlowPathManager) Task() api.DSPathSpec {
 	return self.Path().AddChild("task").
 		SetType(api.PATH_TYPE_DATASTORE_PROTO).
@@ -86,6 +71,12 @@ func (self FlowPathManager) Stats() api.DSPathSpec {
 	return self.Path().AddChild("stats").
 		SetType(api.PATH_TYPE_DATASTORE_JSON).
 		SetTag("FlowStats")
+}
+
+func (self FlowPathManager) Requests() api.DSPathSpec {
+	return self.Path().AddChild("requests").
+		SetType(api.PATH_TYPE_DATASTORE_JSON).
+		SetTag("FlowRequests")
 }
 
 func (self FlowPathManager) UploadMetadata() api.FSPathSpec {

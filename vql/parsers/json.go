@@ -31,10 +31,10 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"www.velocidex.com/golang/velociraptor/accessors"
-	"www.velocidex.com/golang/velociraptor/accessors/file"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/artifacts"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/json"
 	json_tools "www.velocidex.com/golang/velociraptor/tools/json"
 	utils "www.velocidex.com/golang/velociraptor/utils"
@@ -196,7 +196,7 @@ func (self ParseJsonlPlugin) Call(
 		defer fd.Close()
 
 		count := 0
-		reader := bufio.NewReader(fd)
+		reader := bufio.NewReaderSize(fd, constants.BLOCK_SIZE)
 		for {
 			select {
 			case <-ctx.Done():
@@ -289,11 +289,18 @@ func (self ParseJsonArrayPlugin) Call(
 		result_type := result_value.Type()
 		if result_type.Kind() == reflect.Slice {
 			for i := 0; i < result_value.Len(); i++ {
+				item := result_value.Index(i).Interface()
+				item_dict, ok := item.(*ordereddict.Dict)
+				if !ok {
+					item_dict = ordereddict.NewDict().
+						Set("_value", item)
+				}
+
 				select {
 				case <-ctx.Done():
 					return
 
-				case output_chan <- result_value.Index(i).Interface():
+				case output_chan <- item_dict:
 				}
 			}
 		}
@@ -605,13 +612,6 @@ func (self WriteJSONPlugin) Call(
 				return
 			}
 
-			// Make sure we are allowed to write there.
-			err = file.CheckPrefix(arg.Filename)
-			if err != nil {
-				scope.Log("write_jsonl: %v", err)
-				return
-			}
-
 			underlying_file, err := accessors.GetUnderlyingAPIFilename(
 				arg.Accessor, scope, arg.Filename)
 			if err != nil {
@@ -685,10 +685,12 @@ type WatchJsonlPlugin struct{}
 
 func (self WatchJsonlPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_jsonl",
-		Doc:      "Watch a jsonl file and stream events from it.",
-		ArgType:  type_map.AddType(scope, &syslog.ScannerPluginArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "watch_jsonl",
+		Doc:     "Watch a jsonl file and stream events from it.",
+		ArgType: type_map.AddType(scope, &syslog.ScannerPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -713,6 +715,13 @@ func (self WatchJsonlPlugin) Call(
 		client_config_obj, ok := artifacts.GetConfig(scope)
 		if !ok {
 			scope.Log("watch_jsonl: unable to get config")
+			return
+		}
+
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("watch_jsonl: %v", err)
 			return
 		}
 

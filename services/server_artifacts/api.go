@@ -40,13 +40,11 @@ type CollectionContextManager interface {
 	// A Query context track a single query in the collection.
 	GetQueryContext(query *actions_proto.VQLCollectorArgs) QueryContext
 
-	RunQuery(arg *actions_proto.VQLCollectorArgs) error
+	// Start the queries in other goroutines and wait for them all to
+	// finish
+	RunQueries(request []*actions_proto.VQLCollectorArgs) (err error)
 
 	Save() error
-
-	// Cancel all the queries in this collection immediately and wait
-	// for them to complete
-	Cancel(ctx context.Context, princiapl string)
 
 	Close(ctx context.Context)
 

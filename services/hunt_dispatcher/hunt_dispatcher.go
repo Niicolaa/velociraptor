@@ -23,6 +23,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -111,7 +112,8 @@ func (self *HuntDispatcher) participateAllConnectedClients(
 			ordereddict.NewDict().
 				Set("HuntId", hunt_id).
 				Set("ClientId", c),
-			artifacts.HUNT_PARTICIPATION)
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom(hunt_id))
 	}
 
 	return nil
@@ -120,14 +122,18 @@ func (self *HuntDispatcher) participateAllConnectedClients(
 // Applies a callback on all hunts. The callback is not allowed to
 // modify the hunts since it is getting a copy of the hunt object.
 func (self *HuntDispatcher) ApplyFuncOnHunts(
-	ctx context.Context, options services.HuntSearchOptions,
+	ctx context.Context,
+	options services.HuntSearchOptions,
+	hunt_options services.GetHuntOptions,
 	cb func(hunt *api_proto.Hunt) error) error {
-	return self.Store.ApplyFuncOnHunts(ctx, options, cb)
+	return self.Store.ApplyFuncOnHunts(ctx, options, hunt_options, cb)
 }
 
 func (self *HuntDispatcher) GetHunt(
-	ctx context.Context, hunt_id string) (*api_proto.Hunt, bool) {
-	hunt, err := self.Store.GetHunt(ctx, hunt_id)
+	ctx context.Context,
+	hunt_options services.GetHuntOptions,
+	hunt_id string) (*api_proto.Hunt, bool) {
+	hunt, err := self.Store.GetHunt(ctx, hunt_options, hunt_id)
 	if err != nil {
 		return nil, false
 	}
@@ -151,9 +157,10 @@ func (self *HuntDispatcher) GetHunt(
 // and must send mutations instead.
 func (self *HuntDispatcher) ModifyHuntObject(
 	ctx context.Context, hunt_id string,
+	hunt_options services.GetHuntOptions,
 	cb func(hunt *api_proto.Hunt) services.HuntModificationAction) services.HuntModificationAction {
 
-	return self.Store.ModifyHuntObject(ctx, hunt_id,
+	return self.Store.ModifyHuntObject(ctx, hunt_id, hunt_options,
 		func(hunt_record *HuntRecord) services.HuntModificationAction {
 			if hunt_record == nil || hunt_record.Hunt == nil {
 				return services.HuntUnmodified
@@ -182,11 +189,13 @@ func (self *HuntDispatcher) ModifyHuntObject(
 								Set("Hunt", hunt_copy).
 								Set("TriggerParticipation", true),
 						},
-						artifacts.HUNT_UPDATE)
+						artifacts.HUNT_UPDATE.
+							WithSuperUser().WithFrom(hunt_id))
 				}
 				return services.HuntTriggerParticipation
 
-			case services.HuntPropagateChanges:
+				// If the hunt is modified inform the minions immediately.
+			case services.HuntPropagateChanges, services.HuntFlushToDatastore:
 				// Relay the new update to all other hunt dispatchers.
 				journal, err := services.GetJournal(self.config_obj)
 				if err == nil {
@@ -203,9 +212,10 @@ func (self *HuntDispatcher) ModifyHuntObject(
 								Set("HuntId", hunt_record.HuntId).
 								Set("Hunt", hunt_copy),
 						},
-						artifacts.HUNT_UPDATE)
+						artifacts.HUNT_UPDATE.
+							WithSuperUser().WithFrom(hunt_id))
 				}
-				return services.HuntPropagateChanges
+				return modification
 
 			default:
 				return modification
@@ -230,6 +240,7 @@ func (self *HuntDispatcher) checkForExpiry(
 
 		// Collect mutations as quickly as possible to minimize locks.
 		_ = self.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+			services.GetHuntOptions{Request: false},
 			func(hunt_obj *api_proto.Hunt) error {
 				if hunt_obj.State == api_proto.Hunt_RUNNING &&
 					now > hunt_obj.Expires {
@@ -294,6 +305,9 @@ func (self *HuntDispatcher) CreateHunt(
 		return nil, errors.New("No artifacts to collect.")
 	}
 
+	// This is a private field - do not allow the caller to set it.
+	hunt.StartRequest.CompiledCollectorArgs = nil
+
 	if hunt.CreateTime == 0 {
 		hunt.CreateTime = uint64(utils.GetTime().Now().UTC().UnixNano() / 1000)
 	}
@@ -355,8 +369,7 @@ func (self *HuntDispatcher) CreateHunt(
 	// Set the collection ID already on the hunt request - all flows
 	// from this hunt will have the same flow id.
 	hunt.StartRequest.FlowId = utils.CreateFlowIdFromHuntId(hunt.HuntId)
-	hunt.StartRequest.CompiledCollectorArgs = append(
-		hunt.StartRequest.CompiledCollectorArgs, compiled...)
+	hunt.StartRequest.CompiledCollectorArgs = compiled
 	hunt.StartRequest.Creator = hunt.Creator
 
 	// We allow our caller to determine if hunts are created in
@@ -370,6 +383,18 @@ func (self *HuntDispatcher) CreateHunt(
 		hunt.StartTime = hunt.CreateTime
 	}
 
+	err = self.Store.SetHunt(ctx, hunt)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"While writing hunt %v: %w", hunt.HuntId, err)
+	}
+
+	_, err = self.Store.FlushIndex(ctx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"While flushing hunt index for %v: %w", hunt.HuntId, err)
+	}
+
 	row := ordereddict.NewDict().
 		Set("Timestamp", utils.GetTime().Now().UTC().Unix()).
 		Set("Hunt", hunt)
@@ -381,15 +406,27 @@ func (self *HuntDispatcher) CreateHunt(
 
 	err = journal.PushRowsToArtifact(ctx, config_obj,
 		[]*ordereddict.Dict{row},
-		artifacts.HUNT_CREATION)
+		artifacts.HUNT_CREATION.
+			WithSuperUser().
+			WithFrom(hunt.Creator))
 	if err != nil {
 		return nil, err
 	}
 
-	err = self.Store.SetHunt(ctx, hunt)
-	if err != nil {
-		return nil, err
+	// Notify minions if the hunt is already active as they will need
+	// to participate clients in it immediately.
+	if hunt.State == api_proto.Hunt_RUNNING {
+		err = journal.PushRowsToArtifact(ctx, self.config_obj,
+			[]*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("HuntId", hunt.HuntId).
+					Set("Hunt", hunt).
+					Set("TriggerParticipation", true),
+			},
+			artifacts.HUNT_UPDATE.
+				WithSuperUser().WithFrom(hunt.Creator))
 	}
+
 	return hunt, nil
 }
 
@@ -431,8 +468,8 @@ func (self *HuntDispatcher) StartRefresh(
 			if err != nil {
 				return
 			}
-			self.Debug("StartRefresh: LoadHuntsFromDatastore %#v (%v)",
-				stats, err)
+			self.Debug("StartRefresh: LoadHuntsFromDatastore %v (%v)",
+				json.MustMarshalString(stats), err)
 
 			// Flush the index immediately
 			self.Store.FlushIndex(ctx)

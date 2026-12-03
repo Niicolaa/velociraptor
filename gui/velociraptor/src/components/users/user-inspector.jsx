@@ -137,6 +137,24 @@ class PermissionViewer extends Component {
         }
     }
 
+    // ORG_ADMIN role can only be set on the root org.
+    isRoleDisabled = role=>{
+        if(role === "org_admin") {
+            let org_id = this.props.org && this.props.org.id;
+            return org_id != "root";
+        }
+        return false;
+    }
+
+    // ORG_ADMIN permission can only be set on the root org.
+    isPermissionDisabled = perm=>{
+        if(perm === "ORG_ADMIN") {
+            let org_id = this.props.org && this.props.org.id;
+            return org_id != "root";
+        }
+        return false;
+    }
+
     render() {
         if (!this.props.username) {
             return <></>;
@@ -199,6 +217,7 @@ class PermissionViewer extends Component {
 
                           <div className="form-toggle-control">
                             <Form.Switch
+                              disabled={this.isRoleDisabled(role)}
                               id={"Role_" + role}
                               label={T("Role_" + role)}
                               checked={_.indexOf(this.props.acls.roles, role) >= 0}
@@ -262,8 +281,9 @@ class PermissionViewer extends Component {
                           <Form.Switch
                             id={"Perm2_" + perm}
                             label={T("Perm_" + perm)}
-                            disabled={_.indexOf(
-                                this.props.acls.effective_permissions, perm) >= 0}
+                            disabled={
+                                this.isPermissionDisabled(perm) ||
+                                _.indexOf(this.props.acls.effective_permissions, perm) >= 0}
                             checked={_.indexOf(
                                 this.props.acls.effective_permissions, perm) >= 0}
                             onChange={e=>this.changePermissions(
@@ -370,12 +390,16 @@ class UsersOverview extends Component {
         this.setACLsource.cancel();
         this.setACLsource = CancelToken.source();
 
+        // Set the ACL in the gui immediately and wait for the server
+        // to update it. This avoids flicker.
+        this.setState({acl: acl});
+
         api.post("v1/SetUserRoles", acl,
                  this.setACLsource.token).then(response=>{
                      if (response.cancel)
                          return;
-                     this.getACL(acl.name,
-                                 {id: acl.org, name: acl.org_name});
+
+                     this.getACL(acl.name, {id: acl.org, name: acl.org_name});
                      this.props.updateUsers();
                  });
     }
@@ -384,7 +408,6 @@ class UsersOverview extends Component {
         this.getACLsource.cancel();
         this.getACLsource = CancelToken.source();
 
-        this.setState({acl: {}});
         let org_id = org && org.id;
 
         if (!user_name || !org_id) {

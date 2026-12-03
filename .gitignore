@@ -11,6 +11,7 @@ ab0x.go
 output/
 .velociraptor_history.json
 .idea/
+.opencode/
 node_modules/
 package-lock.json
 __debug_bin
@@ -28,3 +29,9 @@ __debug*
 debug.test*
 artifacts/testdata/server/hunts/H.*
 artifacts/testdata/server/users/
+build/packages/
+
+
+bin/rsrc_windows_386.syso
+bin/rsrc_windows_amd64.syso
+docs/winres/winres.json

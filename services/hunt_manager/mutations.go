@@ -63,6 +63,11 @@ func (self *HuntManager) processMutation(
 
 	modification := dispatcher.ModifyHuntObject(
 		ctx, mutation.HuntId,
+		services.GetHuntOptions{
+			// We do not need to know the request, we just mutate the
+			// hunt.
+			Request: false,
+		},
 		func(hunt_obj *api_proto.Hunt) services.HuntModificationAction {
 			modification := services.HuntUnmodified
 			if hunt_obj == nil {
@@ -215,7 +220,11 @@ func (self *HuntManager) directlyAssignFlow(
 	}
 
 	flow_obj, err := launcher.GetFlowDetails(
-		ctx, config_obj, services.GetFlowOptions{},
+		ctx, config_obj,
+		services.GetFlowOptions{
+			// We don't do anything with the request so don't get it
+			Request: false,
+		},
 		assignment.ClientId, assignment.FlowId)
 	if err != nil {
 		return err

@@ -54,23 +54,24 @@ func syncFlowTables(
 	}
 	defer rs_reader.Close()
 
-	enriched_reader, err := result_sets.NewResultSetReaderWithOptions(
-		ctx, config_obj, file_store_factory,
-		hunt_path_manager.EnrichedClients(), options)
-	if err == nil {
-		enriched_reader.Close()
+	if !force {
+		enriched_reader, err := result_sets.NewResultSetReaderWithOptions(
+			ctx, config_obj, file_store_factory,
+			hunt_path_manager.EnrichedClients(), options)
+		if err == nil {
+			enriched_reader.Close()
 
-		// Skip refreshing the enriched table if it is newer than 10 min
-		// old - this helps to reduce unnecessary updates.
-		if !force &&
-			now.Sub(enriched_reader.MTime()) < HuntDispatcherRefresh(config_obj) {
+			// Skip refreshing the enriched table if it is newer than 10 min
+			// old - this helps to reduce unnecessary updates.
+			if now.Sub(enriched_reader.MTime()) < HuntDispatcherRefresh(config_obj) {
 
-			refresh_stats.Lock()
-			refresh_stats.TotalHuntsSkipped++
-			refresh_stats.Unlock()
+				refresh_stats.Lock()
+				refresh_stats.TotalHuntsSkipped++
+				refresh_stats.Unlock()
 
-			return nil, utils.Wrap(utils.CancelledError,
-				"Hunt reindex cancelled because it is still fresh")
+				return nil, utils.Wrap(utils.CancelledError,
+					"Hunt reindex cancelled because it is still fresh")
+			}
 		}
 	}
 
@@ -90,7 +91,7 @@ func syncFlowTables(
 	count := 0
 	for json_str := range json_chan {
 		if throttler != nil {
-			throttler.Wait()
+			throttler.Wait(ctx)
 		}
 
 		participation_row := &hunt_manager.ParticipationRecord{}
@@ -113,7 +114,10 @@ func syncFlowTables(
 		// error out. We then ignore this row.
 		flow, err := launcher.GetFlowDetails(
 			ctx, config_obj,
-			services.GetFlowOptions{},
+			services.GetFlowOptions{
+				// We only need basic request info.
+				Request: false,
+			},
 			participation_row.ClientId, participation_row.FlowId)
 		if err != nil || flow.Context == nil {
 			continue
@@ -243,7 +247,9 @@ func (self *HuntDispatcher) GetFlows(
 				// information.
 			} else {
 				collection_context, err = launcher.GetFlowDetails(
-					ctx, config_obj, services.GetFlowOptions{},
+					ctx, config_obj, services.GetFlowOptions{
+						Request: false,
+					},
 					client_id, flow_id)
 				if err != nil {
 					continue

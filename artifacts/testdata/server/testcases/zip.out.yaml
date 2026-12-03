@@ -8,6 +8,10 @@ Output: [
   "Size": 324724
  },
  {
+  "Name": "remapping_test.zip",
+  "Size": 4229
+ },
+ {
   "Name": "test.vhdx.zip",
   "Size": 192870
  },
@@ -18,7 +22,7 @@ Output: [
 ]
 
 # We use the new pathspec() objects.
-Query: LET hits = SELECT * from foreach(row=zip_files, query= { SELECT OSPath, Mtime, Size from glob( globs=pathspec(DelegateAccessor='file', DelegatePath=OSPath, Path='/**/*.txt'), accessor='zip') } )
+Query: LET hits = SELECT * from foreach(row=zip_files, query= { SELECT OSPath, Mtime, Size from glob( globs='/**/*.txt', root=pathspec(DelegateAccessor='file', DelegatePath=OSPath, Path=""), accessor='zip') } )
 Output: []
 
 Query: SELECT OSPath.Path as Name, Size, Mtime from hits

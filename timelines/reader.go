@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	ntfs "www.velocidex.com/golang/go-ntfs/parser"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/paths"
@@ -39,6 +39,7 @@ type TimelineReader struct {
 	index_stat        api.FileInfo
 
 	transformer Transformer
+	filename    string
 }
 
 func (self *TimelineReader) getIndex(i int) (*IndexRecord, error) {
@@ -54,7 +55,7 @@ func (self *TimelineReader) getIndex(i int) (*IndexRecord, error) {
 	}
 
 	err = binary.Read(self.buffered_index_fd, binary.LittleEndian, idx_record)
-	if err != nil {
+	if err != nil && err != io.EOF {
 		return nil, err
 	}
 	return idx_record, nil
@@ -72,10 +73,18 @@ func (self *TimelineReader) Stat() *timelines_proto.Timeline {
 		return &timelines_proto.Timeline{Id: self.id}
 	}
 
+	stat, err := self.fd.Stat()
+	if err != nil {
+		return &timelines_proto.Timeline{Id: self.id}
+	}
+
 	return &timelines_proto.Timeline{
-		Id:        self.id,
-		StartTime: first_record.Timestamp,
-		EndTime:   last_record.Timestamp,
+		Id:           self.id,
+		StartTime:    first_record.Timestamp,
+		EndTime:      last_record.Timestamp,
+		Size:         stat.Size(),
+		Rows:         int64(last_idx + 1),
+		LastModified: stat.ModTime().Unix(),
 	}
 }
 
@@ -106,7 +115,7 @@ func (self *TimelineReader) Read(ctx context.Context) <-chan TimelineItem {
 		defer close(output_chan)
 
 		_, _ = self.fd.Seek(self.offset, os.SEEK_SET)
-		reader := bufio.NewReader(self.fd)
+		reader := bufio.NewReaderSize(self.fd, constants.BLOCK_SIZE)
 		for {
 			select {
 			case <-ctx.Done():
@@ -154,6 +163,7 @@ func (self *TimelineReader) Read(ctx context.Context) <-chan TimelineItem {
 func (self *TimelineReader) Close() {
 	self.fd.Close()
 	self.index_fd.Close()
+	files.Remove(self.filename)
 }
 
 func (self TimelineReader) New(
@@ -182,7 +192,7 @@ func (self TimelineReader) New(
 		return nil, err
 	}
 
-	paged, err := ntfs.NewPagedReader(
+	paged, err := utils.NewPagedReader(
 		utils.MakeReaderAtter(index_fd), 1024*8, 10)
 	if err != nil {
 		return nil, err
@@ -201,6 +211,7 @@ func (self TimelineReader) New(
 		}),
 		index_stat:  stats,
 		transformer: transformer,
+		filename:    filename.AsClientPath(),
 	}, nil
 
 }

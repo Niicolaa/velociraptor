@@ -21,7 +21,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/go-errors/errors"
@@ -75,10 +74,6 @@ func (self GlobPlugin) Call(
 			return
 		}
 
-		// Expand glob braces over the entire expression - this allows
-		// the alternatives to cover entire paths.
-		globs := glob.ExpandBraces(arg.Globs)
-
 		// Get the root of the glob. If not provided we use the
 		// default root for the accessor.
 		root := arg.Root
@@ -93,7 +88,13 @@ func (self GlobPlugin) Call(
 		if root == nil {
 			// Get the default top level path for this accessor.
 			root = accessor_root
+
 		} else {
+
+			// It may be (although unlikely that the root path is
+			// actually a different type than the accessor
+			// specified. In this case, we need to coerce the root
+			// type into the correct accessor.
 			root.Manipulator = accessor_root.Manipulator
 		}
 
@@ -116,48 +117,18 @@ func (self GlobPlugin) Call(
 			}
 		}
 
-		globber := glob.NewGlobber().WithOptions(options)
+		globber := glob.NewGlobber(scope).WithOptions(options)
 		defer globber.Close()
 
 		// If root is not specified we try to find a common
 		// root from the globs.
-		for _, item := range globs {
-
-			if strings.HasPrefix(item, "{") {
-				scope.Log("glob: Glob item appears to be a pathspec. This is deprecated, please use the root arg instead.")
-
-				// This code attempts to emulate the old behavior for
-				// backwards compatibility: The root is taken to be
-				// the base pathspec and the glob is the Path
-				// component.
-				root, err = root.Parse(item)
-				if err != nil {
-					scope.Log("glob: %v", err)
-					return
-				}
-
-				pathspec := root.PathSpec()
-				item = pathspec.Path
-				pathspec.Path = ""
-				err = root.SetPathSpec(pathspec)
-				if err != nil {
-					scope.Log("glob: %v", err)
-					return
-				}
-			}
-
-			item_path, err := root.Parse(item)
-			if err != nil {
-				scope.Log("glob: %v", err)
-				return
-			}
-
-			err = globber.Add(item_path)
+		for _, item := range arg.Globs {
+			err = globber.AddGlob(item, root)
 			if err != nil {
 				// Reject this expression but keep going - there may
 				// be other globs.
 				scope.Log("glob: Rejected glob expression %v: %v",
-					item_path, err)
+					item, err)
 			}
 		}
 

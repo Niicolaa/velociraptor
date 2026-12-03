@@ -22,14 +22,23 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"runtime/pprof"
 	"sync"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
+	vfilter_utils "www.velocidex.com/golang/vfilter/utils"
 )
 
 func PrintStack() {
 	debug.PrintStack()
+}
+
+func DumpGoroutines() {
+	p := pprof.Lookup("goroutine")
+	if p != nil {
+		_ = p.WriteTo(os.Stdout, 1)
+	}
 }
 
 func Debug(arg interface{}) {
@@ -41,6 +50,7 @@ func DlvBreak() {
 		fmt.Printf("Break")
 		PrintStack()
 	}
+	vfilter_utils.DlvBreak()
 }
 
 var (

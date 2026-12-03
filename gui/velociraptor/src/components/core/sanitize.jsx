@@ -2,7 +2,7 @@
 // allow proper tag and value.
 
 // NOTE: This is also done in the go server using bluemonday but this
-// is a second layer of defence in case something slips in we do it
+// is a second layer of defense in case something slips in we do it
 // again in javascript.
 import parse from 'html-react-parser';
 import DOMPurify from 'dompurify';
@@ -14,7 +14,7 @@ export function sanitize(html) {
         // Line up with NewBlueMondayPolicy() in reporting/gui.go
         CUSTOM_ELEMENT_HANDLING: {
             tagNameCheck: /^(notebook|grr|bar-chart|scatter-chart|time-chart|tool-viewer|velo)-/,
-            attributeNameCheck: /value|params|base-url|adtype|caption/,
+            attributeNameCheck: /^(value|params|base-url|adtype|caption|version|text|href|icon)$/,
             allowCustomizedBuiltInElements: true,
         },
     });

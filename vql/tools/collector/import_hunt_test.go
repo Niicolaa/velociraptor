@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -83,13 +84,14 @@ func (self *TestSuite) TestCreateAndImportHunt() {
 	assert.NoError(self.T(), err)
 
 	request := &api_proto.Hunt{
+		Creator:         "Admin",
 		HuntDescription: "My hunt",
 		StartRequest: &flows_proto.ArtifactCollectorArgs{
 			Artifacts: []string{"TestArtifact", "AnotherTestArtifact"},
 		},
 	}
 
-	acl_manager := acl_managers.NullACLManager{}
+	acl_manager := acl_managers.NewServerACLManager(self.ConfigObj, "admin")
 	hunt_dispatcher, err := services.GetHuntDispatcher(self.ConfigObj)
 	assert.NoError(self.T(), err)
 
@@ -124,6 +126,12 @@ func (self *TestSuite) TestCreateAndImportHunt() {
 		return flow.Context.State == flows_proto.ArtifactCollectorContext_FINISHED
 	})
 
+	// Set for tests
+	hunts.AllowHuntsOnServer = true
+	defer func() {
+		hunts.AllowHuntsOnServer = false
+	}()
+
 	flow_update := (&hunts.AddToHuntFunction{}).Call(
 		ctx, scope, ordereddict.NewDict().
 			Set("hunt_id", hunt.HuntId).
@@ -133,7 +141,8 @@ func (self *TestSuite) TestCreateAndImportHunt() {
 
 	// Wait here until the collection is completed.
 	vtesting.WaitUntil(time.Second, self.T(), func() bool {
-		hunt, pres := hunt_dispatcher.GetHunt(self.Ctx, hunt.HuntId)
+		hunt, pres := hunt_dispatcher.GetHunt(self.Ctx,
+			services.GetHuntOptions{}, hunt.HuntId)
 		assert.True(self.T(), pres)
 
 		return hunt.Stats.TotalClientsWithResults >= 1
@@ -146,7 +155,7 @@ func (self *TestSuite) TestCreateAndImportHunt() {
 			Set("hunt_id", hunt.HuntId).
 			Set("wait", true))
 
-	download_pathspec, ok := result.(path_specs.FSPathSpec)
+	download_pathspec, ok := result.(*path_specs.FSPathSpec)
 	assert.True(self.T(), ok)
 	assert.NotEmpty(self.T(), download_pathspec.String())
 
@@ -197,7 +206,14 @@ func (self *TestSuite) TestCreateAndImportHunt() {
 	// test_utils.GetMemoryFileStore(self.T(), self.ConfigObj).Debug()
 	golden.Set("Imported Flow", self.snapshotHuntFlow())
 
-	goldie.Assert(self.T(), "TestCreateAndImportHunt", json.MustMarshalIndent(golden))
+	goldie.Assert(self.T(), "TestCreateAndImportHunt", self.clearFixture(
+		json.MustMarshalIndent(golden)))
+}
+
+var fixtureCleanRegex = regexp.MustCompile(`\\"Timestamp\\":\d+`)
+
+func (self *TestSuite) clearFixture(in []byte) []byte {
+	return []byte(fixtureCleanRegex.ReplaceAllLiteralString(string(in), `\"Timestamp\":*`))
 }
 
 func (self *TestSuite) snapshotHuntFlow() *ordereddict.Dict {
@@ -373,7 +389,7 @@ func (self *TestSuite) makeScope() vfilter.Scope {
 	// Now create a download of this collection.
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
-		ACLManager: acl_managers.NullACLManager{},
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
 		Logger:     logging.NewPlainLogger(self.ConfigObj, &logging.FrontendComponent),
 		Env:        ordereddict.NewDict(),
 	}

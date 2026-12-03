@@ -1,5 +1,6 @@
-//go:build windows && amd64
-// +build windows,amd64
+//go:build windows && (amd64 || arm64)
+// +build windows
+// +build amd64 arm64
 
 // References
 // http://blogs.microsoft.co.il/pavely/2014/02/05/creating-a-winobj-like-tool/
@@ -15,7 +16,6 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/hillu/go-ntdll"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/allocs"
 	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -134,7 +134,7 @@ func GetObjects(ctx context.Context,
 		}
 
 		object_directory_infos = append(object_directory_infos, item)
-		full_path := utils.Join(path, item.Name.String())
+		full_path := filepath.Join(path, item.Name.String())
 		info := &WinObjDesc{
 			Name: full_path,
 			Type: item.TypeName.String(),

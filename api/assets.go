@@ -30,7 +30,6 @@ import (
 
 	"github.com/andybalholm/brotli"
 	errors "github.com/go-errors/errors"
-	"github.com/gorilla/csrf"
 	"github.com/lpar/gzipped"
 	"www.velocidex.com/golang/velociraptor/api/proto"
 	api_utils "www.velocidex.com/golang/velociraptor/api/utils"
@@ -96,7 +95,6 @@ func GetTemplateHandler(
 
 			args := gui_assets.HTMLtemplateArgs{
 				Timestamp: time.Now().UTC().UnixNano() / 1000,
-				CsrfToken: csrf.Token(r),
 				BasePath:  api_utils.GetBasePath(config_obj),
 				Heading:   "Heading",
 				UserTheme: user_options.Theme,

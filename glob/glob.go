@@ -109,6 +109,8 @@ type Globber struct {
 	// A sentinel globber is a special globber that reports its
 	// matches.
 	sentinel *_Sentinel
+
+	scope vfilter.Scope
 }
 
 func (self *Globber) is_sentinel() bool {
@@ -148,20 +150,21 @@ func (self *RootGlobber) WithOptions(options GlobOptions) *RootGlobber {
 // A factory for a new Globber. To use the globber simply Add() any
 // patterns and call ExpandWithContext() using a suitable
 // FileSystemAccessor.
-func NewGlobber() *RootGlobber {
+func NewGlobber(scope vfilter.Scope) *RootGlobber {
 	res := &RootGlobber{
 		id: utils.GetId(),
 	}
-	res.Globber = newGlobberWithRoot(res)
+	res.Globber = newGlobberWithRoot(scope, res)
 
 	globTracker.Register(res)
 
 	return res
 }
 
-func newGlobberWithRoot(root *RootGlobber) *Globber {
+func newGlobberWithRoot(scope vfilter.Scope, root *RootGlobber) *Globber {
 	return &Globber{
 		root:    root,
+		scope:   scope,
 		filters: make(map[_PathFilterer]*Globber),
 	}
 }
@@ -187,10 +190,34 @@ func (self Globber) _DebugString(indent string) string {
 	return strings.Join(result, "\n")
 }
 
-// Add a new pattern to the filter tree.
-func (self *Globber) Add(pattern *accessors.OSPath) error {
+func (self *Globber) AddGlob(glob string,
+	root *accessors.OSPath) error {
+
+	// Expand glob braces over the entire expression - this allows
+	// the alternatives to cover entire paths.
+	new_globs, err := ExpandBraces(glob)
+	if err != nil {
+		return err
+	}
+	for _, g := range new_globs {
+		ps, err := root.Parse(g)
+		if err != nil {
+			return err
+		}
+
+		err = self.add_pathspec(ps)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// add_pathspec a new pattern to the filter tree.
+func (self *Globber) add_pathspec(pattern *accessors.OSPath) error {
 	// Convert the pattern into path components.
-	filter, err := convert_glob_into_path_components(pattern)
+	filter, err := convert_glob_into_path_components(self.scope, pattern)
 	if err == nil {
 		// Expand path components into alternatives
 		return self._expand_path_components(filter, 0, []string{
@@ -212,7 +239,8 @@ func (self *Globber) _add_filter(components []_PathFilterer, globs []string) err
 		if pres {
 			current = next
 		} else {
-			next := newGlobberWithRoot(self.root).WithOptions(self.options)
+			next := newGlobberWithRoot(self.scope, self.root).
+				WithOptions(self.options)
 			current.filters[element] = next
 			current = next
 		}
@@ -453,18 +481,13 @@ func (self Globber) _expand_path_components(
 var (
 	// Support Brace Expansion {a,b}. NOTE: This happens before wild card
 	// expansions so you can do /foo/bar/{*.exe,*.dll}.
-
-	// Note: Since alternate syntax is similar to Pathspecs (which are
-	// plain JSON dicts) we need to tell them apart. Therefore we do
-	// not accept an alternate group at the first character. A path
-	// separator can always be added to disambiguate. For example:
-	// This is ok: /{/bin/ls,/bin/rm}
-	// This is not ok: {/bin/ls,/bin/rm}
-	_GROUPING_PATTERN = regexp.MustCompile("^(.+)[{]([^{}]+)[}](.*)$")
+	_GROUPING_PATTERN = regexp.MustCompile("^(.*)[{]([^{}]+)[}](.*)$")
 	_RECURSION_REGEX  = regexp.MustCompile(`^\*\*(\d*)`)
 
 	// A regex indicating if there are shell globs in this path.
 	_GLOB_MAGIC_CHECK = regexp.MustCompile("[*?[]")
+
+	_BRACE_CHARS = regexp.MustCompile("[{}]")
 )
 
 // Converts a glob pattern into a list of pathspec components.
@@ -480,8 +503,8 @@ var (
 //
 //	                      {path: 'test.*\\Z(?ms)', type: "RECURSIVE",
 //				 {path: '.*exe\\Z(?ms)', type="REGEX"}]]
-func convert_glob_into_path_components(pattern *accessors.OSPath) (
-	[]_PathFilterer, error) {
+func convert_glob_into_path_components(
+	scope vfilter.Scope, pattern *accessors.OSPath) ([]_PathFilterer, error) {
 	var result []_PathFilterer
 
 	for _, path_component := range pattern.Components {
@@ -491,8 +514,13 @@ func convert_glob_into_path_components(pattern *accessors.OSPath) (
 
 		// A ** in the path component means recurse into directories that
 		// match the pattern.
-		if groups := _RECURSION_REGEX.FindStringSubmatch(
-			path_component); len(groups) > 0 {
+		groups := _RECURSION_REGEX.FindStringSubmatch(path_component)
+		if len(groups) > 0 {
+			if path_component != groups[0] {
+				scope.Warn("Invalid Glob component `%v`: recursive globs "+
+					"must appear on their own component - ignoring followed data",
+					path_component)
+			}
 
 			// Default depth: Previously this was set low
 			// to prevent run away globs but now we cancel
@@ -513,8 +541,11 @@ func convert_glob_into_path_components(pattern *accessors.OSPath) (
 					path_component, groups[0], "*", 1)),
 				depth: depth,
 			})
+			continue
+		}
 
-		} else if m := _GLOB_MAGIC_CHECK.FindString(path_component); len(m) > 0 {
+		m := _GLOB_MAGIC_CHECK.FindString(path_component)
+		if len(m) > 0 {
 
 			matcher := &_RegexComponent{
 				regexp: FNmatchTranslate(path_component),
@@ -526,12 +557,12 @@ func convert_glob_into_path_components(pattern *accessors.OSPath) (
 			}
 			matcher.compiled = compiled
 			result = append(result, matcher)
-
-		} else {
-			result = append(result, _LiteralComponent{
-				path: path_component,
-			})
+			continue
 		}
+
+		result = append(result, _LiteralComponent{
+			path: path_component,
+		})
 	}
 	return result, nil
 }
@@ -634,14 +665,19 @@ func DevOf(file_info accessors.FileInfo) (uint64, bool) {
 
 // Duplicate brace expansions into multiple globs:
 // /usr/bin/*.{exe,dll} -> /usr/bin/*.exe, /usr/bin/*.dll
-func ExpandBraces(patterns []string) []string {
-	result := make([]string, 0, len(patterns))
+func ExpandBraces(pattern string) ([]string, error) {
+	var result []string
 
-	for _, pattern := range patterns {
-		_brace_expansion(pattern, &result)
+	_brace_expansion(pattern, &result)
+
+	for _, r := range result {
+		if _BRACE_CHARS.MatchString(r) {
+			return nil, fmt.Errorf(
+				"Invalid brace expression `%v`", pattern)
+		}
 	}
 
-	return result
+	return result, nil
 }
 
 func _brace_expansion(pattern string, result *[]string) {

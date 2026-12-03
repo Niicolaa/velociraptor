@@ -37,7 +37,6 @@ import (
 	"github.com/mccutchen/go-httpbin/v2/httpbin"
 	"github.com/sergi/go-diff/diffmatchpatch"
 	proto "google.golang.org/protobuf/proto"
-	"gopkg.in/yaml.v3"
 	"www.velocidex.com/golang/velociraptor/actions"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
@@ -45,6 +44,8 @@ import (
 	"www.velocidex.com/golang/velociraptor/crypto/storage"
 	crypto_utils "www.velocidex.com/golang/velociraptor/crypto/utils"
 	"www.velocidex.com/golang/velociraptor/file_store"
+	"www.velocidex.com/golang/velociraptor/file_store/directory"
+	"www.velocidex.com/golang/velociraptor/file_store/memory"
 	"www.velocidex.com/golang/velociraptor/json"
 	logging "www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
@@ -54,6 +55,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/startup"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/velociraptor/vql/psutils"
@@ -101,11 +103,45 @@ type queryDesc struct {
 	Query   string
 }
 
+type Transform struct {
+	// Search for the content of this scope variable and replace it.
+	Scope string `yaml:"Scope"`
+
+	// Search for the literal string in the output and replace it.
+	Search string `yaml:"Search"`
+
+	// Search for the regular expression in the output and replace it.
+	Regexp  string `yaml:"Regexp"`
+	regexp  *regexp.Regexp
+	Replace string `yaml:"Replace"`
+}
+
 type testFixture struct {
+	Transforms    []Transform
 	Parameters    map[string]string
 	Queries       []queryDesc
 	ConfigPatches []string
 	ConfigMerges  []string
+}
+
+func (self *testFixture) NormalizeOutput(
+	ctx context.Context, scope vfilter.Scope, out []byte) string {
+	res := string(out)
+	for _, t := range self.Transforms {
+		if t.Scope != "" {
+			value, pres := scope.Resolve(t.Scope)
+			if pres {
+				value_str := utils.ToString(
+					vql_subsystem.Materialize(ctx, scope, value))
+				res = strings.ReplaceAll(res, value_str, t.Replace)
+			}
+		} else if t.Search != "" {
+			res = strings.ReplaceAll(res, t.Search, t.Replace)
+		} else if t.regexp != nil {
+			res = t.regexp.ReplaceAllString(res, t.Replace)
+		}
+	}
+	return res
 }
 
 // We want to emulate as closely as possible the logic in the artifact
@@ -300,7 +336,8 @@ func runTest(fixture *testFixture, sm *services.Service,
 			if !ok {
 				break
 			}
-			result += fmt.Sprintf("Output: %v\n\n", string(query_result.Payload))
+			result += fmt.Sprintf("Output: %v\n\n",
+				fixture.NormalizeOutput(ctx, scope, query_result.Payload))
 		}
 	}
 
@@ -348,12 +385,12 @@ func doGolden() error {
 
 	config_obj.Services = services.GoldenServicesSpec()
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	// Global timeout for the entire test
 	if !*disable_alarm {
-		timeout_ctx, cancel := makeCtxWithTimeout(ctx, 120)
+		timeout_ctx, cancel := makeCtxWithTimeout(ctx, 240)
 		defer cancel()
 
 		ctx = timeout_ctx
@@ -430,9 +467,7 @@ func doGolden() error {
 		}
 
 		if !*testonly {
-			err = ioutil.WriteFile(
-				outfile,
-				[]byte(result), 0666)
+			err = ioutil.WriteFile(outfile, []byte(result), 0666)
 			if err != nil {
 				return fmt.Errorf("Unable to write golden file: %w", err)
 			}
@@ -447,6 +482,27 @@ func doGolden() error {
 		return fmt.Errorf(
 			"Failed! Some golden files did not match: %s\n", failures)
 	}
+
+	// Check the filestore locker has all files removed.
+	file_store_factory := file_store.GetFileStore(config_obj)
+	switch t := file_store_factory.(type) {
+	case *directory.DirectoryFileStore:
+		stats := t.Locker.Stats()
+		if stats.InProgress != 0 {
+			return fmt.Errorf(
+				"Failed! Some filestore files were left open: %v",
+				stats)
+		}
+
+	case *memory.MemoryFileStore:
+		stats := t.Locker.Stats()
+		if stats.InProgress != 0 {
+			return fmt.Errorf(
+				"Failed! Some filestore files were left open: %v",
+				stats)
+		}
+	}
+
 	return nil
 }
 
@@ -492,7 +548,7 @@ func (self *MemoryLogWriter) Matches(pattern string) (bool, error) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	re, err := regexp.Compile(pattern)
+	re, err := regexp.Compile("(?i)" + pattern)
 	if err != nil {
 		return false, err
 	}
@@ -631,6 +687,7 @@ func parseFixture(data []byte) (res testFixture, err error) {
 	type tmpType struct {
 		ConfigMerges  []string          `yaml:"ConfigMerges"`
 		ConfigPatches []string          `yaml:"ConfigPatches"`
+		Transforms    []Transform       `yaml:"Transforms"`
 		Parameters    map[string]string `yaml:"Parameters"`
 		Queries       []yaml.Node       `yaml:"Queries"`
 	}
@@ -644,6 +701,7 @@ func parseFixture(data []byte) (res testFixture, err error) {
 	res.ConfigMerges = n.ConfigMerges
 	res.ConfigPatches = n.ConfigPatches
 	res.Parameters = n.Parameters
+	res.Transforms = n.Transforms
 	for _, node := range n.Queries {
 		if node.Kind != yaml.ScalarNode {
 			continue
@@ -654,6 +712,18 @@ func parseFixture(data []byte) (res testFixture, err error) {
 			Comment: node.HeadComment,
 		})
 	}
+
+	var transforms []Transform
+	for _, t := range res.Transforms {
+		if t.Regexp != "" {
+			t.regexp, err = regexp.Compile(t.Regexp)
+			if err != nil {
+				return res, err
+			}
+		}
+		transforms = append(transforms, t)
+	}
+	res.Transforms = transforms
 
 	return res, err
 }

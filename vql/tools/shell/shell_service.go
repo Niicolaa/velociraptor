@@ -12,6 +12,8 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/artifacts"
+	"www.velocidex.com/golang/velociraptor/services/debug"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -22,6 +24,8 @@ var (
 	shellManager = &ShellManager{
 		sessions: map[string]*ShellSession{},
 	}
+
+	closeChannelMagic = fmt.Sprintf("%v", utils.GetGUID())
 )
 
 type ShellManager struct {
@@ -66,7 +70,7 @@ func (self *ShellManager) Get(
 
 func (self *ShellManager) mergeSecretToRequest(
 	ctx context.Context, scope vfilter.Scope,
-	arg *StartShellFunctionArgs, secret_name string) (*StartShellFunctionArgs, error) {
+	arg *StartShellFunctionArgs) (*StartShellFunctionArgs, error) {
 	execve_args := &ShellPluginArgs{
 		Argv:   arg.Argv,
 		Env:    arg.Env,
@@ -95,8 +99,7 @@ func (self *ShellManager) newShellSession(
 
 	original_args := append([]string{}, arg.Argv...)
 	if arg.Secret != "" {
-		arg, err = self.mergeSecretToRequest(
-			ctx, scope, arg, arg.Secret)
+		arg, err = self.mergeSecretToRequest(ctx, scope, arg)
 		if err != nil {
 			return nil, err
 		}
@@ -143,8 +146,30 @@ func (self *ShellManager) newShellSession(
 		return nil, err
 	}
 
-	wg.Add(3)
+	input_chan := make(chan string, 10)
+
+	res = &ShellSession{
+		Name:    arg.Name,
+		wg:      wg,
+		owner:   self,
+		cancel:  cancel,
+		input:   input_chan,
+		output:  output_chan,
+		command: command,
+		stdin:   stdin_pipe,
+		stdout:  stdout_pipe,
+		stderr:  stderr_pipe,
+
+		Started: utils.GetTime().Now(),
+	}
+	vql_subsystem.GetRootScope(scope).AddDestructor(res.Close)
+
+	wg.Add(1)
 	go pumpFromPipeToOutput(sub_ctx, wg, stdout_pipe, func(data []byte) {
+		res.updateStat(func(in *ShellSession) {
+			in.TotalBytesStdout += len(data)
+		})
+
 		select {
 		case <-sub_ctx.Done():
 			return
@@ -154,7 +179,12 @@ func (self *ShellManager) newShellSession(
 		}
 	})
 
+	wg.Add(1)
 	go pumpFromPipeToOutput(sub_ctx, wg, stderr_pipe, func(data []byte) {
+		res.updateStat(func(in *ShellSession) {
+			in.TotalBytesStderr += len(data)
+		})
+
 		select {
 		case <-sub_ctx.Done():
 			return
@@ -166,8 +196,18 @@ func (self *ShellManager) newShellSession(
 
 	// Also report any stdin messages to the output channel. This
 	// ensures they are delivered in order.
-	input_chan := make(chan string, 10)
+	wg.Add(1)
 	go pumpToPipeFromInput(sub_ctx, wg, input_chan, func(data string) {
+		if data == closeChannelMagic {
+			res.Close()
+			return
+		}
+
+		res.updateStat(func(in *ShellSession) {
+			in.TotalBytesStdin += len(data)
+			in.LastCommand = string(data)
+		})
+
 		select {
 		case <-sub_ctx.Done():
 			return
@@ -183,25 +223,38 @@ func (self *ShellManager) newShellSession(
 		return nil, err
 	}
 
-	res = &ShellSession{
-		Name:    arg.Name,
-		wg:      wg,
-		owner:   self,
-		cancel:  cancel,
-		input:   input_chan,
-		output:  output_chan,
-		command: command,
-		stdin:   stdin_pipe,
-		stdout:  stdout_pipe,
-		stderr:  stderr_pipe,
-	}
-
+	// Wait for the command to exit then quit all the contexts and
+	// pumping routines.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
+
+		err := command.Wait()
+		if err != nil {
+			scope.Log("shell_session: command exited with %v", err)
+		}
+	}()
+
+	// When all the pumping functions are finished, then close the
+	// output channel to finish the query.
+	go func() {
+		defer cancel()
+
 		wg.Wait()
-		res.Close()
+		close(res.output)
 	}()
 
 	return res, nil
+}
+
+func (self *ShellManager) WriteProfile(ctx context.Context,
+	scope vfilter.Scope, output_chan chan vfilter.Row) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	for _, v := range self.sessions {
+		v.WriteProfile(ctx, scope, output_chan)
+	}
 }
 
 // A shell is a persistent session
@@ -220,12 +273,54 @@ type ShellSession struct {
 	stdout  io.ReadCloser
 	stderr  io.ReadCloser
 	command *exec.Cmd
+	closed  bool
+
+	// Stats
+	TotalBytesStdin  int
+	TotalBytesStdout int
+	TotalBytesStderr int
+	LastCommand      string
+	Started          time.Time
 
 	input  chan string
 	output chan vfilter.Row
 }
 
+func (self *ShellSession) updateStat(cb func(in *ShellSession)) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	cb(self)
+}
+
+func (self *ShellSession) WriteProfile(ctx context.Context,
+	scope vfilter.Scope, output_chan chan vfilter.Row) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return
+	case output_chan <- ordereddict.NewDict().
+		Set("Name", self.Name).
+		Set("StartedAgo", utils.GetTime().Now().
+			Sub(self.Started).Round(time.Second).String()).
+		Set("LastCommand", self.LastCommand).
+		Set("TotalBytesStdin", self.TotalBytesStdin).
+		Set("TotalBytesStdout", self.TotalBytesStdout).
+		Set("TotalBytesStderr", self.TotalBytesStderr):
+	}
+}
+
 func (self *ShellSession) WriteStdin(ctx context.Context, data string) {
+	self.mu.Lock()
+	closed := self.closed
+	self.mu.Unlock()
+
+	if closed {
+		return
+	}
+
 	select {
 	case <-ctx.Done():
 		return
@@ -234,7 +329,7 @@ func (self *ShellSession) WriteStdin(ctx context.Context, data string) {
 }
 
 func (self *ShellSession) CloseStdin() {
-	self.stdin.Close()
+	self.input <- closeChannelMagic
 }
 
 type StartShellFunctionArgs struct {
@@ -292,4 +387,10 @@ func (self StartShellFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeM
 
 func init() {
 	vql_subsystem.RegisterFunction(&StartShellFunction{})
+	debug.RegisterProfileWriter(debug.ProfileWriterInfo{
+		Name:          "shell_sessions",
+		Description:   "Current state of the Shell sessions",
+		ProfileWriter: shellManager.WriteProfile,
+		Categories:    []string{"Global", "VQL", "Plugins"},
+	})
 }

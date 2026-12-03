@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/Velocidex/yaml/v2"
 	"github.com/go-errors/errors"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
@@ -33,6 +32,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -114,10 +114,12 @@ func (self ExportNotebookFunction) Call(ctx context.Context,
 
 func (self ExportNotebookFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "notebook_export",
-		Doc:      "Exports a notebook to a zip file or HTML.",
-		ArgType:  type_map.AddType(scope, &ExportNotebookArg{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Name:    "notebook_export",
+		Doc:     "Exports a notebook to a zip file or HTML.",
+		ArgType: type_map.AddType(scope, &ExportNotebookArg{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.PREPARE_RESULTS).Build(),
 	}
 }
 
@@ -531,7 +533,8 @@ func ExportNotebookToHTML(
 			return nil, err
 		}
 
-		_, err = tee_writer.Write([]byte(fmt.Sprintf(HtmlPreable, notebook.Name)))
+		_, err = fmt.Fprintf(tee_writer, HtmlPreable,
+			html.EscapeString(notebook.Name))
 		if err != nil {
 			return nil, err
 		}

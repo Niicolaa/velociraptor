@@ -69,6 +69,7 @@ func (self JournalPlugin) Call(
 					scope.Log("parse_journald: %v", err)
 					return
 				}
+				defer journal.Close()
 
 				journal.RawLogs = arg.Raw
 				journal.MinTime = arg.StartTime
@@ -113,6 +114,13 @@ func (self WatchJournaldPlugin) Call(
 			return
 		}
 
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("watch_evtx: %s", err.Error())
+			return
+		}
+
 		event_channel := make(chan vfilter.Row)
 
 		// Register the output channel as a listener to the
@@ -147,10 +155,12 @@ func (self WatchJournaldPlugin) Call(
 
 func (self WatchJournaldPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_journald",
-		Doc:      "Watch a journald file and stream events from it. ",
-		ArgType:  type_map.AddType(scope, &WatchJournalPluginArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "watch_journald",
+		Doc:     "Watch a journald file and stream events from it. ",
+		ArgType: type_map.AddType(scope, &WatchJournalPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 

@@ -12,8 +12,11 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"www.velocidex.com/golang/velociraptor/acls"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/api/tables"
+	"www.velocidex.com/golang/velociraptor/constants"
+	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -53,6 +56,12 @@ func (self *ApiServer) GetHuntFlows(
 		return nil, Status(self.verbose, err)
 	}
 
+	result := &api_proto.GetTableResponse{
+		Columns: []string{
+			"ClientId", "Hostname", "FlowId", "StartedTime", "State", "Duration",
+			"TotalBytes", "TotalRows",
+		}}
+
 	scope := vql_subsystem.MakeScope()
 	flow_chan, total_rows, err := hunt_dispatcher.GetFlows(
 		ctx, org_config_obj,
@@ -61,15 +70,11 @@ func (self *ApiServer) GetHuntFlows(
 		},
 		scope, in.HuntId, int(in.StartRow))
 	if err != nil {
-		return nil, Status(self.verbose, err)
+		result.Error = utils.MakeError(err)
+		return result, nil
 	}
 
-	result := &api_proto.GetTableResponse{
-		TotalRows: total_rows,
-		Columns: []string{
-			"ClientId", "Hostname", "FlowId", "StartedTime", "State", "Duration",
-			"TotalBytes", "TotalRows",
-		}}
+	result.TotalRows = total_rows
 
 	for flow := range flow_chan {
 		if flow.Context == nil {
@@ -134,19 +139,23 @@ func (self *ApiServer) GetHuntTable(
 		return nil, Status(self.verbose, err)
 	}
 
-	hunts, total, err := hunt_dispatcher.GetHunts(ctx, org_config_obj, options,
-		int64(in.StartRow), int64(in.Rows))
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-
 	result := &api_proto.GetTableResponse{
-		TotalRows: total,
 		Columns: []string{
 			"State", "Tags", "HuntId",
 			"Description", "Created",
 			"Started", "Expires", "Scheduled", "Creator",
 		}}
+
+	hunts, total, err := hunt_dispatcher.GetHunts(
+		ctx, org_config_obj, options,
+		services.GetHuntOptions{Request: false},
+		int64(in.StartRow), int64(in.Rows))
+	if err != nil {
+		result.Error = utils.MakeError(err)
+		return result, nil
+	}
+
+	result.TotalRows = total
 
 	for _, hunt := range hunts {
 		var total_clients_scheduled uint64
@@ -328,8 +337,12 @@ func (self *ApiServer) ModifyHunt(
 	principal := user_record.Name
 
 	permissions := acls.COLLECT_CLIENT
-	if in.State == api_proto.Hunt_RUNNING {
+	switch in.State {
+	case api_proto.Hunt_RUNNING:
 		permissions = acls.START_HUNT
+
+	case api_proto.Hunt_DELETED:
+		permissions = acls.DELETE_RESULTS
 	}
 
 	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
@@ -362,6 +375,7 @@ func (self *ApiServer) ModifyHunt(
 		Expires:     in.Expires,
 		Tags:        in.Tags,
 		User:        principal,
+		Recalculate: in.Recalculate,
 	}
 
 	err = hunt_dispatcher.MutateHunt(ctx, org_config_obj, mutation)
@@ -399,7 +413,9 @@ func (self *ApiServer) ListHunts(
 	}
 
 	result, err := hunt_dispatcher.ListHunts(
-		ctx, org_config_obj, in)
+		ctx, org_config_obj,
+		services.GetHuntOptions{Request: false},
+		in)
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
@@ -454,14 +470,19 @@ func (self *ApiServer) GetHunt(
 		return nil, Status(self.verbose, err)
 	}
 
-	result, pres := hunt_dispatcher.GetHunt(ctx, in.HuntId)
+	result, pres := hunt_dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			Request: in.IncludeRequest || in.IncludeTruncatedRequest,
+		},
+		in.HuntId)
 	if !pres {
 		return nil, Status(self.verbose,
 			fmt.Errorf("%w: %v", services.HuntNotFoundError, in.HuntId))
 	}
 
-	if !in.IncludeRequest && result.StartRequest != nil {
+	if in.IncludeTruncatedRequest && result.StartRequest != nil {
 		result.StartRequest.CompiledCollectorArgs = nil
+		truncateHuntRequest(result.StartRequest)
 	}
 
 	return result, nil
@@ -619,17 +640,14 @@ func (self *ApiServer) EstimateHunt(
 				os_name = "darwin"
 			}
 
-			client_info_manager, err := services.GetClientInfoManager(org_config_obj)
-			if err != nil {
-				return nil, Status(self.verbose, err)
-			}
-
-			for hit := range indexer.SearchIndexWithPrefix(ctx,
-				org_config_obj, "all") {
+			for hit := range indexer.SearchIndexWithPrefix(ctx, org_config_obj, "all") {
 				client_id := hit.Entity
-				client_info, err := client_info_manager.Get(ctx, client_id)
+				system, err := services.GetClientInfoItem(ctx, org_config_obj, client_id,
+					func(record *actions_proto.ClientInfo) (interface{}, error) {
+						return record.System, nil
+					})
 				if err == nil {
-					if os_name == client_info.System {
+					if os_name == system {
 						is_client_recent(hit.Entity, seen)
 					}
 				}
@@ -680,4 +698,21 @@ func (self *ApiServer) EstimateHunt(
 	return &api_proto.HuntStats{
 		TotalClientsScheduled: uint64(len(seen)),
 	}, nil
+}
+
+func truncateHuntRequest(req *flows_proto.ArtifactCollectorArgs) {
+	if req == nil {
+		return
+	}
+
+	for _, spec := range req.Specs {
+		if spec.Parameters == nil {
+			continue
+		}
+		for _, env := range spec.Parameters.Env {
+			if len(env.Value) > constants.MAX_ENV_TRUNCATE_LIMIT {
+				env.Value = env.Value[:constants.MAX_ENV_TRUNCATE_LIMIT] + " ..."
+			}
+		}
+	}
 }

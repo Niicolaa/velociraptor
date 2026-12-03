@@ -2,7 +2,10 @@
 # for all options currently available.
 
 # The values you see are the default values that will be used when the
-# option is omitted.
+# option is omitted. If an item is a list, the default list applies
+# only when the item is empty. If you want to preserve some of the
+# default items in the list, you should copy the entire default list
+# and set it.
 
 ## This is the version of the Velociraptor binary used to generate
 ## this configuration file. It simply annotates the produced file and
@@ -140,10 +143,11 @@ Client:
 
   ## A URL to a proxy that will be used to connect to the server. Some
   ## environments have egress filtering requiring Velociraptor to use
-  ## a proxy to be able to reach the server. NOTE: We do not support
-  ## PAC based proxy configurations or Windows domain authentication -
-  ## you might need to add an allow rule to the proxy config to allow
-  ## the Velociraptor server URL without authentication.
+  ## a proxy to be able to reach the server. NOTE: We do support PAC
+  ## based proxy configurations (see below), but we do not support
+  ## Windows domain authentication - you might need to add an allow
+  ## rule to the proxy config to allow the Velociraptor server URL
+  ## without authentication.
   proxy: https://proxy:3128/
 
   ## Some proxy configurations are more complex. You can specify a
@@ -160,7 +164,8 @@ Client:
        "^https://localhost/": ""
 
     # Location of a PAC file (overrides the above settings). This can
-    # be a file:// URL or even a data: url.
+    # be a file:// URL or even a data: url (safest option - this
+    # embeds the pac file in the config file).
     pac: "<not set>"
 
     # If this is set we ignore the HTTP_PROXY and HTTPS_PROXY
@@ -390,6 +395,12 @@ Client:
   # ignored and we refresh according to this setting.  This setting
   # takes effect both on the client and on the server.
   dns_cache_refresh_min: 0
+
+  # Client specific logging configuration - this can be different from
+  # the server configuration. Usually the client does not log anything
+  # but you can enable this for debugging.
+  Logging:
+
 
 ## This section configures the API service. The API server accepts
 ## connections from the GUI gRPC gateway, as well as connections from
@@ -621,6 +632,21 @@ GUI:
     # setup. You probably do not want this enabled in production.
     oidc_debug: false
 
+
+    # In many IdP the email address can be changed and is not
+    # verified. By default Velociraptor OIDC authenticator pins the
+    # email address to the immutable sub GUID reported by the OIDC
+    # server. This stops email addresss hijacking in some situation
+    # but prevents the same email from being used by different IdP
+    # servers. Set this parameter to disable this pinning and allow
+    # the same email address on different OIDC sub IDs. Be careful
+    # that users are not able to set any email address for their
+    # account in the IdP as this allows them to take over other user's
+    # accounts. This setting is required for the MultiAuthenticator to
+    # work properly.
+    disable_email_to_sub_pin: false
+
+
     # Additional OIDC claims configuration. This is an experimental
     # setting and should not be used except for specific situations.
     claims:
@@ -684,6 +710,24 @@ GUI:
     sub_authenticators:
       - type: Google
 
+  # Orgs can be redirected by the GUI. When the user selects this org,
+  # the server will re-route requests to the remote endpoint and
+  # incorporate them into the GUI. This allows distributed, isolated
+  # servers to be treated as part of the same deployment.
+  redirected_orgs:
+    # The OrgId to be redirected - this should be unique on the
+    # server.
+  - org_id:  O1234
+    org_name: RedirectedOrg
+
+    # The org id that will be mapped on the remote server.
+    redirected_org_id: "root"
+
+    # A path to an API config file created by the remote server. The
+    # API user should have the impersonate permission so it can relay
+    # API calls on behalf of the user logged into the current system.
+    api_config_file: /path/to/api.file.yaml
+
 ## This is the internal Velociraptor CA configuration. It is needed to
 ## sign new API keys. Secure deployments can remove this part of the
 ## config and safely store it offline.
@@ -724,7 +768,15 @@ Frontend:
   # A proxy setting to use - Velociraptor needs to connect to download
   # tools. This setting will force it to go out over this proxy. NOTE-
   # If you don't want to allow outbound connections, just set this to
-  # an non existent setting (e.g. http://127.0.0.1:3128).
+  # an non-existent setting (e.g. http://127.0.0.1:3128).
+  #
+  # SECURITY: This proxy setting and the proxy_config below control
+  # ALL server-initiated outbound HTTP connections, including tool
+  # materialization and VQL's http_client() plugin. Without a proxy or
+  # with a permissive proxy, any user with admin-equivalent
+  # permissions can make the server fetch arbitrary URLs, including
+  # internal RFC 1918 addresses and cloud endpoints. Set a restrictive
+  # proxy or configure proxy_url_regexp to limit outbound destinations
   proxy: "http://127.0.0.1:3128"
 
   # These proxy settings are exactly the same as the
@@ -782,7 +834,6 @@ Frontend:
     type: noip
 
     # The hostname to update
-    hostname: www.velo.com
     ddns_username: 1234233452
     ddns_password: 2313e2324
 
@@ -926,6 +977,15 @@ Frontend:
     client_info_sync_time: 0
     client_info_write_time: 0
 
+    # Old versions of Velociraptor would write client records
+    # separately. This is no longer used as the records are combined
+    # into larger index files. However, it may still be worth writing
+    # the legacy records because it allows Velociraptor to rebuild the
+    # index if needed. This may prove to add too much to the load so
+    # we can turn it off by default in future.
+    client_info_skip_writing_legacy_records: false
+
+
     # The journal files are used to queue messages between event
     # generators and event consumers when the consumer is unable to
     # drain these quickly enough. The setting specifies the maximum
@@ -936,6 +996,15 @@ Frontend:
     # How often to save an index snapshot to storage (default 600
     # sec). Index files are typically 150kb / 1000 clients.
     index_snapshot_frequency: 10
+
+    # Various housekeeping tasks operate with lower priority on the
+    # server. This rate throttles these to a reasonable rate. Default
+    # is 100 per second. Set to -1 to disable.
+    housekeep_op_rate: 100
+
+    # How many housekeeping threads are allowed (default 4)
+    housekeep_concurrency: 4
+
 
 ## Velociraptor has a datastore abstraction and can use a number of
 ## possible data storage engines. This section configures the data
@@ -1008,7 +1077,6 @@ Datastore:
   # writes but at the same time prevent frequently written files from
   # never flushing to disk.
   memcache_write_mutation_min_age: 1000 # Default 1000 msec
-  int64 memcache_write_mutation_max_age: 5000  # Default 5000 msec
 
   ## MemcacheFileDataStore will cache small files in memory to improve
   ## efficiency. This is the maximum size of the cache.
@@ -1036,6 +1104,15 @@ Datastore:
   # - zlib: Zlib compression enabled on collections. This is the
   #   default setting when communicating with newer clients.
   compression: "zlib"
+
+  # The maximum size of stored objects in the datastore. The Datastore
+  # is assumed to contain smallish objects which are read and written
+  # atomically. This setting places a limit on the size of these
+  # objects to maintain efficiency and speed. If you hit this limit it
+  # means that you need to rethink your approach. See
+  # https:docs.velociraptor.app/knowledge_base/tips/grpc_errors/ The
+  # default size is 4Mb.
+  max_object_size: 4194304
 
 ## Configure logging behavior
 Logging:
@@ -1287,6 +1364,11 @@ server_type: linux
 ## client. NOTE: This is currently not very robust - i.e. it does not
 ## hide the artifact names very well - you should not name artifacts
 ## in a sensitive way.
+##
+## This value is server-only and is NOT distributed to client
+## configuration files. Do not confuse it with Client.nonce,
+## which is a different value that IS sent to clients for org
+## grouping.
 obfuscation_nonce: zKJDb3KcWh8=
 
 # Path to store autocert certificates.
@@ -1375,7 +1457,7 @@ defaults:
   acl_lru_timeout_sec: 60
 
   # Ignore messages from unauthenticated clients for this long - gives
-  # them a chance to enrol first (default 10 sec).
+  # them a chance to enroll first (default 10 sec).
   unauthenticated_lru_timeout_sec: 10
 
   # Controls how exports work (creating hunt or collection exports to a
@@ -1507,16 +1589,22 @@ security:
   # this is empty the file accessor will work on all
   # directories. If you want to disable access to the server's
   # filesystem you can set this to a non existent directory,
-  # e.g. /nonexistent/ .
+  # e.g. /nonexistent/ . The below shows the default list, which is used
+  # if nothing is set here. You should copy and modify the entire list
+  # to preserve the defaults.
   allowed_file_accessor_prefix:
     - /tmp/
 
-  # Deny takes precedent over allow.
+  # Deny takes precedent over allow. The below shows the default list,
+  # which is used if nothing is set here. You should copy and modify
+  # the entire list to preserve the defaults.
   denied_file_accessor_prefix:
     - /bin/
 
-  # A list of prefixes allowed for the fs accessor. All other
-  # prefixes will be rejected.
+  # A list of prefixes allowed for the fs accessor. All other prefixes
+  # will be rejected. The below shows the default list, which is used
+  # if nothing is set here. You should copy and modify the entire list
+  # to preserve the defaults.
   allowed_fs_accessor_prefix:
    - artifact_definitions
    - clients
@@ -1527,15 +1615,19 @@ security:
    - server_artifacts
    - server_artifacts_logs
 
-  # Deny takes precedent over allow.
+  # Deny takes precedent over allow. IMPORTANT: Setting this list replaces
+  # the built-in deny list (acl, backups, config, orgs, secrets, users)
+  # rather than merging with it. If you add custom prefixes here, you must
+  # also include any of the built-in prefixes you want to keep.
   denied_fs_accessor_prefix:
    - config
-
 
   # If these are set we enforce VQL to only have the specified allowed
   # VQL plugins and functions. This is a way to harden the server by
   # removing potentially sensitive functionality to allow only
-  # approved VQL plugins to run.
+  # approved VQL plugins to run. The below shows some examples but the
+  # default is actually an empty list which causes no plugins to be
+  # restricted.
   allowed_plugins:
     - glob
   allowed_functions:
@@ -1544,7 +1636,9 @@ security:
     - auto
 
   # Alternatively, it might be easier to deny specific plugins and
-  # functions and accessors.
+  # functions and accessors. The below shows some examples but the
+  # default is actually an empty list which causes no plugins to be
+  # denied.
   denied_plugins:
     - execve
 
@@ -1554,8 +1648,10 @@ security:
   denied_accessors:
     - s3
 
-  # When the server is in lockdown mode the following permissions
-  # will be denied (Even for administrators).
+  # When the server is in lockdown mode the following permissions will
+  # be denied (Even for administrators). The below shows the default
+  # list, which is used if nothing is set here. You should copy and
+  # modify the entire list to preserve the defaults.
   lockdown_denied_permissions:
    - ARTIFACT_WRITER
    - SERVER_ARTIFACT_WRITER
@@ -1599,3 +1695,14 @@ security:
   # confidential information.
   shadowed_env_vars:
     - VELOCIRAPTOR_CONFIG
+
+
+  # Clients can include labels baked into their configuration file
+  # (See `Client.labels` ).  The below regex controls which labels are
+  # accepted. By default a regex is not specified, meaning that
+  # clients may not label themselves.
+  #
+  # Be aware that rogue clients can specify any label accepted by the
+  # below regex and so can participate in labeled hunts.
+  # If you want the clients to auto label set this to `.+`
+  client_self_labels_regex: ""

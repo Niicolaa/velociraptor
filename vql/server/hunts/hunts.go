@@ -29,18 +29,22 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	artifact_paths "www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/hunt_dispatcher"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/vql/tools"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
 )
 
 type HuntsPluginArgs struct {
-	HuntId string `vfilter:"optional,field=hunt_id,doc=A hunt id to read, if not specified we list all of them."`
+	HuntId  string `vfilter:"optional,field=hunt_id,doc=A hunt id to read, if not specified we list all of them."`
+	Summary bool   `vfilter:"optional,field=summary,doc=If specified we fetch just the basic summary of the flow. This is a bit faster."`
 }
 
 type HuntsPlugin struct{}
@@ -87,7 +91,9 @@ func (self HuntsPlugin) Call(
 
 		// Show a specific hunt
 		if arg.HuntId != "" {
-			hunt_obj, pres := hunt_dispatcher.GetHunt(ctx, arg.HuntId)
+			hunt_obj, pres := hunt_dispatcher.GetHunt(ctx,
+				services.GetHuntOptions{Request: !arg.Summary},
+				arg.HuntId)
 			if pres {
 				select {
 				case <-ctx.Done():
@@ -103,6 +109,7 @@ func (self HuntsPlugin) Call(
 
 		err = hunt_dispatcher.ApplyFuncOnHunts(
 			ctx, services.AllHunts,
+			services.GetHuntOptions{Request: !arg.Summary},
 			func(hunt *api_proto.Hunt) error {
 				hunts = append(hunts, json.ConvertProtoToOrderedDict(hunt))
 				return nil
@@ -130,6 +137,7 @@ func (self HuntsPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vf
 		Doc:      "Retrieve the list of hunts.",
 		ArgType:  type_map.AddType(scope, &HuntsPluginArgs{}),
 		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Version:  2,
 	}
 }
 
@@ -178,70 +186,90 @@ func (self HuntResultsPlugin) Call(
 			return
 		}
 
-		available_artifacts, err := self.GetAvailableArtifacts(ctx, config_obj, arg.HuntId)
-		if err != nil {
-			scope.Log("hunt_results: %v", err)
-			return
-		}
-
-		if len(available_artifacts) == 0 {
-			scope.Log("hunt_results: not artifacts available")
-			return
-		}
-
-		// If no artifact is specified, get the first one from
-		// the hunt.
-		if arg.Artifact == "" {
-			arg.Artifact = available_artifacts[0]
-		} else if arg.Source != "" {
-			arg.Artifact += "/" + arg.Source
-		}
-
-		if !utils.InString(available_artifacts, arg.Artifact) {
-			scope.Log("hunt_results: artifact %v not available in hunt. "+
-				"Available artifacts are %v",
-				arg.Artifact, strings.Join(available_artifacts, ", "))
-			return
-		}
-
 		if len(arg.Orgs) == 0 {
 			arg.Orgs = append(arg.Orgs, config_obj.OrgId)
 		}
 
 		principal := vql_subsystem.GetPrincipal(scope)
 
-		org_manager, err := services.GetOrgManager()
-		if err != nil {
-			return
-		}
-
+	orgs_loop:
 		for _, org_id := range arg.Orgs {
-			org_config_obj, err := org_manager.GetOrgConfig(org_id)
-			if err != nil {
-				continue
+			org_id := utils.NormalizedOrgId(org_id)
+
+			// Operate on another org through the query plugin.
+			if !utils.CompareOrgIds(org_id, config_obj.OrgId) {
+				pl := &tools.QueryPlugin{}
+				args.Delete("orgs")
+				row_chan := pl.Call(ctx, scope, ordereddict.NewDict().
+					Set("query", "SELECT * FROM hunt_results(`**`=Args)").
+					Set("env", ordereddict.NewDict().Set("Args", args)).
+					Set("org_id", org_id))
+				for {
+					select {
+					case <-ctx.Done():
+						return
+
+					case row, ok := <-row_chan:
+						if !ok {
+							continue orgs_loop
+						}
+
+						row_dict, ok := row.(*ordereddict.Dict)
+						if ok {
+							row_dict.Set("OrgId", org_id)
+						}
+						output_chan <- row
+					}
+				}
 			}
 
 			// Make sure the principal has read access in this org.
 			permissions := acls.READ_RESULTS
 			perm, err := services.CheckAccess(
-				org_config_obj, principal, permissions)
+				config_obj, principal, permissions)
 			if !perm || err != nil {
 				continue
 			}
 
-			indexer, err := services.GetIndexer(org_config_obj)
+			available_artifacts, err := self.GetAvailableArtifacts(ctx, config_obj, arg.HuntId)
+			if err != nil {
+				scope.Log("hunt_results: %v", err)
+				continue
+			}
+
+			if len(available_artifacts) == 0 {
+				scope.Log("hunt_results: no artifacts available")
+				continue
+			}
+
+			// If no artifact is specified, get the first one from
+			// the hunt.
+			if arg.Artifact == "" {
+				arg.Artifact = available_artifacts[0]
+			} else if arg.Source != "" {
+				arg.Artifact = paths.FullArtifactName(arg.Artifact, arg.Source)
+			}
+
+			if !utils.InString(available_artifacts, arg.Artifact) {
+				scope.Log("hunt_results: artifact %v not available in hunt. "+
+					"Available artifacts are %v",
+					arg.Artifact, strings.Join(available_artifacts, ", "))
+				return
+			}
+
+			indexer, err := services.GetIndexer(config_obj)
 			if err != nil {
 				return
 			}
 
-			hunt_dispatcher, err := services.GetHuntDispatcher(org_config_obj)
+			hunt_dispatcher, err := services.GetHuntDispatcher(config_obj)
 			if err != nil {
 				return
 			}
 
 			options := services.FlowSearchOptions{BasicInformation: true}
 			flow_chan, _, err := hunt_dispatcher.GetFlows(
-				ctx, org_config_obj, options, scope, arg.HuntId, 0)
+				ctx, config_obj, options, scope, arg.HuntId, 0)
 			if err != nil {
 				// If there are no flows in this hunt - it is not an
 				// error it just means no results.
@@ -253,29 +281,25 @@ func (self HuntResultsPlugin) Call(
 				// Use the indexer for enriching with Fqdn
 				fqdn := ""
 				api_client, err := indexer.FastGetApiClient(ctx,
-					org_config_obj, flow_details.Context.ClientId)
+					config_obj, flow_details.Context.ClientId)
 				if err == nil {
 					if api_client.OsInfo != nil {
 						fqdn = api_client.OsInfo.Fqdn
 					}
 				}
 
-				artifact_name := arg.Artifact
-				if arg.Source != "" {
-					artifact_name += "/" + arg.Source
-				}
+				artifact_name := paths.FullArtifactName(arg.Artifact, arg.Source)
 
-				// Read individual flow's results.
-				path_manager, err := artifact_paths.NewArtifactPathManager(
-					ctx, org_config_obj,
+				// Read individual flow's results. Flows must be of
+				// type MODE_CLIENT because hunts never run on the
+				// server.
+				path_manager := artifact_paths.NewArtifactPathManagerWithMode(
+					config_obj,
 					flow_details.Context.ClientId,
 					flow_details.Context.SessionId,
-					artifact_name)
-				if err != nil {
-					continue
-				}
+					artifact_name, artifact_modes.MODE_CLIENT)
 
-				file_store_factory := file_store.GetFileStore(org_config_obj)
+				file_store_factory := file_store.GetFileStore(config_obj)
 
 				reader, err := result_sets.NewResultSetReader(
 					file_store_factory, path_manager.Path())
@@ -289,8 +313,11 @@ func (self HuntResultsPlugin) Call(
 				for row := range reader.Rows(ctx) {
 					row.Set("FlowId", flow_details.Context.SessionId).
 						Set("ClientId", flow_details.Context.ClientId).
-						Set("_OrgId", org_id).
 						Set("Fqdn", fqdn)
+
+					if len(arg.Orgs) > 1 {
+						row.Set("OrgId", org_id)
+					}
 
 					select {
 					case <-ctx.Done():
@@ -314,7 +341,9 @@ func (self HuntResultsPlugin) GetAvailableArtifacts(
 		return nil, err
 	}
 
-	hunt_obj, pres := hunt_dispatcher_service.GetHunt(ctx, hunt_id)
+	hunt_obj, pres := hunt_dispatcher_service.GetHunt(ctx,
+		services.GetHuntOptions{Request: false},
+		hunt_id)
 	if !pres {
 		return nil, utils.Wrap(utils.NotFoundError, "Hunt not found")
 	}
@@ -337,13 +366,8 @@ func (self HuntResultsPlugin) GetAvailableArtifacts(
 		artifact_def, ok := repository.Get(ctx, config_obj, artifact)
 		if ok {
 			for _, source := range artifact_def.Sources {
-				name := artifact_def.Name
-
-				if source.Name != "" {
-					name += "/" + source.Name
-				}
-
-				artifacts = append(artifacts, name)
+				artifacts = append(artifacts,
+					paths.FullArtifactName(artifact_def.Name, source.Name))
 			}
 		}
 	}

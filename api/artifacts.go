@@ -180,6 +180,8 @@ func checkArtifact(
 	artifact string) (*launcher.AnalysisState, error) {
 
 	state := launcher.NewAnalysisState(artifact)
+	defer state.Done()
+
 	manager, err := services.GetRepositoryManager(config_obj)
 	if err != nil {
 		return nil, err
@@ -202,9 +204,13 @@ func checkArtifact(
 
 	if err != nil {
 		return &launcher.AnalysisState{
-			Errors: []string{err.Error()},
-		}, nil
+			Errors: []*launcher.VerifierError{{
+				Name:    launcher.YAML_ERROR,
+				Message: err.Error(),
+			}}}, nil
 	}
+
+	state.ArtifactName = artifact_obj.Name
 
 	// Verify the artifact
 	launcher.VerifyArtifact(
@@ -850,4 +856,26 @@ func MakeCollectorRequest(
 	}
 
 	return result
+}
+
+func ModifyRequestForCustomArtifacts(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	repository services.Repository,
+	request *flows_proto.ArtifactCollectorArgs) {
+	for i, name := range request.Artifacts {
+		custom_name := "Custom." + name
+		_, pres := repository.Get(ctx, config_obj, custom_name)
+		if pres {
+			request.Artifacts[i] = custom_name
+		}
+	}
+
+	for _, spec := range request.Specs {
+		custom_name := "Custom." + spec.Artifact
+		_, pres := repository.Get(ctx, config_obj, custom_name)
+		if pres {
+			spec.Artifact = custom_name
+		}
+	}
 }

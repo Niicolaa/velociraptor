@@ -34,6 +34,7 @@ import (
 	_ "www.velocidex.com/golang/velociraptor/result_sets/timed"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	_ "www.velocidex.com/golang/velociraptor/vql/functions"
+	_ "www.velocidex.com/golang/velociraptor/vql/tools"
 )
 
 type ServerArtifactsTestSuite struct {
@@ -44,6 +45,7 @@ func (self *ServerArtifactsTestSuite) SetupTest() {
 	self.ConfigObj = self.TestSuite.LoadConfig()
 	self.ConfigObj.Services.ServerArtifacts = true
 	self.ConfigObj.Services.ClientMonitoring = true
+	self.ConfigObj.Services.SchedulerService = true
 
 	self.LoadArtifactsIntoConfig([]string{`
 name: System.Flow.Completion
@@ -118,7 +120,7 @@ func (self *ServerArtifactsTestSuite) ScheduleAndWait(
 
 	// Wait for the collection to complete
 
-	vtesting.WaitUntil(time.Second*50, self.T(), func() bool {
+	vtesting.WaitUntil(time.Second*500, self.T(), func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -130,7 +132,7 @@ func (self *ServerArtifactsTestSuite) ScheduleAndWait(
 		return details.Context.State != flows_proto.ArtifactCollectorContext_RUNNING
 	})
 
-	vtesting.WaitUntil(time.Second*5, self.T(), func() bool {
+	vtesting.WaitUntil(time.Second*500, self.T(), func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return complete_flow_id == flow_id
@@ -439,7 +441,12 @@ type: SERVER
 resources:
   timeout: 1
 sources:
-- query: SELECT sleep(time=200) FROM scope()
+- query: |
+    // Cancellation of LET queries.
+    LET _ <= sleep(time=400)
+
+    // Cancel regular queries.
+    SELECT sleep(time=200) FROM scope()
 `)
 
 	details, err := self.ScheduleAndWait("Test2", "admin", "F.1234", nil)

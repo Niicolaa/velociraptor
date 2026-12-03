@@ -73,7 +73,9 @@ func (self DeleteHuntPlugin) Call(ctx context.Context,
 			return
 		}
 
-		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx, arg.HuntId)
+		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx,
+			services.GetHuntOptions{Request: false},
+			arg.HuntId)
 		if !pres {
 			scope.Log("hunt_delete: '%s' not found", arg.HuntId)
 			return
@@ -114,7 +116,10 @@ func (self DeleteHuntPlugin) Call(ctx context.Context,
 			workers = int(arg.Workers)
 		}
 
-		pool := pond.NewPool(workers)
+		pool := pond.NewPool(workers,
+			pond.WithContext(ctx),
+			pond.WithQueueSize(2),
+			pond.WithoutPanicRecovery())
 
 		for flow_details := range flow_chan {
 			if flow_details == nil || flow_details.Context == nil {

@@ -33,7 +33,7 @@ class OfflinePaginator extends PaginationBuilder {
 
 const tool_name_lookup = {
     Windows: "VelociraptorWindows",
-    Windows_x86: "VelociraptorWindows_x86",
+    WindowsArm64: "VelociraptorWindowsArm64",
     Linux: "VelociraptorLinux",
     MacOS: "VelociraptorCollector",
     MacOSArm: "VelociraptorCollector",
@@ -68,7 +68,7 @@ class OfflineCollectorParameters  extends React.Component {
                         }}
                       >
                         <option value="Windows">Windows</option>
-                        <option value="Windows_x86">Windows_x86</option>
+                        <option value="WindowsArm64">WindowsArm64</option>
                         <option value="Linux">Linux</option>
                         <option value="MacOS">Mac OS</option>
                         <option value="MacOSArm">Mac OS Arm</option>
@@ -90,13 +90,11 @@ class OfflineCollectorParameters  extends React.Component {
                       >
                         <option value="None">{T("None")}</option>
                         <option value="X509">{T("X509 Certificate/Frontend Cert")}</option>
-                        <option value="PGP">{T("PGP Encryption")}</option>
                         <option value="Password">{T("Password")}</option>
                       </Form.Control>
                     </Col>
                   </Form.Group>
-                  {(this.props.parameters.encryption_scheme === "PGP" ||
-                    this.props.parameters.encryption_scheme === "X509") &&
+                  {this.props.parameters.encryption_scheme === "X509" &&
                    <Form.Group as={Row} >
                      <Form.Label column sm="3">{T("Public Key/Cert")}</Form.Label>
                      <Col sm="8">

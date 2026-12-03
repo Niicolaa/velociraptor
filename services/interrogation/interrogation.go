@@ -40,6 +40,7 @@ import (
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -119,12 +120,15 @@ func (self *EnrollmentService) ProcessEnrollment(
 		return err
 	}
 
-	client_info, err := client_info_manager.Get(ctx, client_id)
+	last_interrogate, err := services.GetClientInfoItemString(ctx, config_obj, client_id,
+		func(client_info *actions_proto.ClientInfo) (string, error) {
+			return client_info.LastInterrogateFlowId, nil
+		})
 
 	// If we have a valid client record we do not need to
 	// interrogate. Interrogation happens automatically only once -
 	// the first time a client appears.
-	if err == nil && client_info.LastInterrogateFlowId != "" {
+	if err == nil && last_interrogate != "" {
 		return nil
 	}
 
@@ -148,14 +152,17 @@ func (self *EnrollmentService) ProcessEnrollment(
 	}
 
 	// Try again in case things changed while we waited for the limiter.
-	client_info, err = client_info_manager.Get(ctx, client_id)
-	if err == nil && client_info.LastInterrogateFlowId != "" {
+	last_interrogate, err = services.GetClientInfoItemString(ctx, config_obj, client_id,
+		func(client_info *actions_proto.ClientInfo) (string, error) {
+			return client_info.LastInterrogateFlowId, nil
+		})
+	if err == nil && last_interrogate != "" {
 		return nil
 	}
 
 	// Create a placeholder client record for interrogation.
 	err = client_info_manager.Set(ctx, &services.ClientInfo{
-		&actions_proto.ClientInfo{
+		ClientInfo: &actions_proto.ClientInfo{
 			ClientId: client_id,
 		}})
 	if err != nil {
@@ -381,11 +388,8 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	defer cancel()
 
 	file_store_factory := file_store.GetFileStore(config_obj)
-	path_manager, err := artifacts.NewArtifactPathManager(ctx, config_obj,
-		client_id, flow_id, artifact)
-	if err != nil {
-		return err
-	}
+	path_manager := artifacts.NewArtifactPathManagerWithMode(config_obj,
+		client_id, flow_id, artifact, artifact_modes.MODE_CLIENT)
 
 	rs_reader, err := result_sets.NewResultSetReader(
 		file_store_factory, path_manager.Path())
@@ -395,6 +399,13 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	defer rs_reader.Close()
 
 	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	// Make sure this is a real client.
+	err = client_info_manager.ValidateClientId(
+		client_id, !services.SERVER_OK)
 	if err != nil {
 		return err
 	}
@@ -432,7 +443,8 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	journal.PushRowsToArtifactAsync(ctx, config_obj,
 		ordereddict.NewDict().
 			Set("ClientId", client_id),
-		artifacts.INTERROGATION_QUEUE)
+		artifacts.INTERROGATION_QUEUE.
+			WithSuperUser().WithFrom("EnrollmentService"))
 
 	return nil
 }
@@ -444,7 +456,8 @@ func NewInterrogationService(
 
 	limit_rate := int64(100)
 	if config_obj.Frontend != nil &&
-		config_obj.Frontend.Resources.EnrollmentsPerSecond > 0 {
+		config_obj.Frontend.Resources != nil &&
+		config_obj.Frontend.Resources.EnrollmentsPerSecond != 0 {
 		limit_rate = config_obj.Frontend.Resources.EnrollmentsPerSecond
 	}
 

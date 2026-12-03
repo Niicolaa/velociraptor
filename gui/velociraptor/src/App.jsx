@@ -29,7 +29,6 @@ import VeloHunts from './components/hunts/hunts.jsx';
 import UserDashboard from './components/sidebar/user-dashboard.jsx';
 import UserLabel from './components/users/user-label.jsx';
 import EventMonitoring from './components/events/events.jsx';
-import SnackbarProvider from 'react-simple-snackbar';
 import Snackbar from './components/core/snackbar.jsx';
 import Welcome from './components/welcome/welcome.jsx';
 import LoginPage from './components/welcome/login.jsx';
@@ -183,7 +182,7 @@ class App extends Component {
                        <ArtifactInspector client={this.state.client}/>
                      </Route>
                      <Route path="/users/:user?" component={UserInspector}/>
-                     <Route path="/hunts/:hunt_id?/:tab?">
+                     <Route path="/hunts/:hunt_id?/:tab?/:params_json?">
                        <VeloHunts/>
                      </Route>
                      <Route path="/host/:client_id([^/]{7,})/:action?">
@@ -213,14 +212,14 @@ class App extends Component {
                        * "server". For now we assume the client_id is
                        * longer than 7 chars
                        */}
-                     <Route path="/collected/:client_id([^/]{7,})/:flow_id?/:tab?">
+                     <Route path="/collected/:client_id([^/]{7,})/:flow_id?/:tab?/:params_json?">
                        <ClientSetterFromRoute client={this.state.client} setClient={this.setClient} />
                        <ClientFlowsView client={this.state.client} />
                      </Route>
                      <Route path="/collected/server/:flow_id?/:tab?">
                        <ServerFlowsView />
                      </Route>
-                     <Route path="/notebooks/:notebook_id?">
+                     <Route path="/notebooks/:notebook_id?/:artifact?/:params_json?">
                        <Notebook />
                      </Route>
                      <Route path="/events/:client_id([^/]{7,})/:artifact?/:time?">
@@ -241,7 +240,6 @@ class App extends Component {
                    </Nav>
                    <Nav>
                      <VeloLiveClock className="float-right" />
-                     <Snackbar />
                    </Nav>
                  </Navbar>
                </div>;
@@ -251,31 +249,30 @@ class App extends Component {
         return (
             <div>
               <UserSettings>
-                <SnackbarProvider>
-                  <SidebarKeyNavigator client={this.state.client}/>
-                  <Switch>
-                    <Route path="/fullscreen/shell/:artifact/:client_id/:flow_id">
-                      <ShellViewerFullScreen />
-                    </Route>
+                <SidebarKeyNavigator client={this.state.client}/>
+                <Switch>
+                  <Route path="/fullscreen/shell/:artifact/:client_id/:flow_id">
+                    <ShellViewerFullScreen />
+                  </Route>
 
-                    <Route path="/fullscreen/notebooks/:notebook_id">
-                      <FullScreenNotebook />
-                    </Route>
-                    <Route path="/fullscreen/hunts/:hunt_id/notebook">
-                      <FullScreenHuntNotebook />
-                    </Route>
-                    <Route path="/fullscreen/collected/:client_id/:flow_id/notebook">
-                      <FullScreenFlowNotebook />
-                    </Route>
-                    <Route path="/fullscreen/table/:state">
-                      <FullScreenTable />
-                    </Route>
-                    <Route>
-                      { this.renderApp() }
-                    </Route>
-                  </Switch>
-                  <KeyboardHelp />
-                </SnackbarProvider>
+                  <Route path="/fullscreen/notebooks/:notebook_id">
+                    <FullScreenNotebook />
+                  </Route>
+                  <Route path="/fullscreen/hunts/:hunt_id/notebook">
+                    <FullScreenHuntNotebook />
+                  </Route>
+                  <Route path="/fullscreen/collected/:client_id/:flow_id/notebook">
+                    <FullScreenFlowNotebook />
+                  </Route>
+                  <Route path="/fullscreen/table/:state">
+                    <FullScreenTable />
+                  </Route>
+                  <Route>
+                    { this.renderApp() }
+                  </Route>
+                </Switch>
+                <KeyboardHelp />
+                <Snackbar />
               </UserSettings>
             </div>
         );
@@ -287,10 +284,16 @@ class App extends Component {
         // rendering the main page with this special login page.
         if (window.ErrorState) {
             if (window.ErrorState.Type === "Login") {
-                return <LoginPage/>;
+                return <>
+                         <LoginPage/>
+                         <Snackbar />
+                       </>;
             }
             if (window.ErrorState.Type === "Logoff") {
-                return <LogoffPage/>;
+                return <>
+                         <LogoffPage/>
+                         <Snackbar />
+                       </>;
             }
         }
 

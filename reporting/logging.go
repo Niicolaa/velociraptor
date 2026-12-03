@@ -50,6 +50,8 @@ func newNotebookCellLogger(
 		return nil, err
 	}
 
+	scope.AddDestructor(rs_writer.Close)
+
 	return &notebookCellLogger{
 		ctx:        ctx,
 		config_obj: config_obj,
@@ -120,7 +122,9 @@ func (self *notebookCellLogger) processAlert(msg string) error {
 	return journal.PushJsonlToArtifact(
 		self.ctx, self.config_obj,
 		serialized, 1,
-		artifacts.ALERT_QUEUE.WithUser(principal))
+		artifacts.ALERT_QUEUE.
+			WithSuperUser().
+			WithFrom(principal))
 }
 
 func (self *notebookCellLogger) Messages() []string {

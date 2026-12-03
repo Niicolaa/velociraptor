@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +45,7 @@ import (
 	launcher_mod "www.velocidex.com/golang/velociraptor/services/launcher"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	_ "www.velocidex.com/golang/velociraptor/vql/functions"
+	_ "www.velocidex.com/golang/velociraptor/vql/networking"
 	_ "www.velocidex.com/golang/velociraptor/vql/parsers/csv"
 	_ "www.velocidex.com/golang/velociraptor/vql/protocols"
 )
@@ -75,6 +78,7 @@ sources:
 func (self *LauncherTestSuite) SetupTest() {
 	self.ConfigObj = self.TestSuite.LoadConfig()
 	self.ConfigObj.Services.ServerArtifacts = true
+	self.ConfigObj.Services.SchedulerService = true
 
 	self.TestSuite.SetupTest()
 }
@@ -148,7 +152,7 @@ func (self *LauncherTestSuite) TestCompilingWithTools() {
 	assert.Equal(self.T(), getEnvValue(compiled[0].Env, "Tool_Tool1_FILENAME"), "mytool.exe")
 	assert.Equal(self.T(), getEnvValue(compiled[0].Env, "Tool_Tool1_URL"), tool_url)
 
-	assert.Equal(self.T(), len(compiled[0].Query), 2)
+	assert.Equal(self.T(), len(compiled[0].Query), 1)
 
 	// Now serve the tool from Velociraptor's public directory
 	// instead.
@@ -406,8 +410,8 @@ func (self *LauncherTestSuite) TestCompiling() {
 	assert.Equal(self.T(), compiled[0].Timeout, request.Timeout)
 
 	// Compile into 2 queries, the last have a valid Name field.
-	assert.Equal(self.T(), len(compiled[0].Query), 2)
-	assert.NotEqual(self.T(), compiled[0].Query[1].Name, "")
+	assert.Equal(self.T(), len(compiled[0].Query), 1)
+	assert.NotEqual(self.T(), compiled[0].Query[0].Name, "")
 }
 
 var CompilingMultipleArtifacts = []string{
@@ -545,7 +549,8 @@ func (self *LauncherTestSuite) TestCompilingMultipleLimitedArtifacts() {
 		services.CompilerOptions{}, request)
 	assert.NoError(self.T(), err)
 
-	json.Dump(compiled)
+	goldie.Assert(self.T(), "TestCompilingMultipleLimitedArtifacts",
+		json.MustMarshalIndent(compiled))
 }
 
 // Server events need to be compiled slightly differently - each source
@@ -604,7 +609,8 @@ sources:
 
 	// The parameters (Env) and type conversion preamble should be
 	// duplicated across both VQLCollectorArgs instances.
-	goldie.Assert(self.T(), "TestCompilingServerEvents", json.MustMarshalIndent(compiled))
+	goldie.Assert(self.T(), "TestCompilingServerEvents",
+		json.MustMarshalIndent(compiled))
 }
 
 func (self *LauncherTestSuite) TestCompilingObfuscation() {
@@ -630,7 +636,8 @@ func (self *LauncherTestSuite) TestCompilingObfuscation() {
 			ObfuscateNames: false,
 		}, request)
 	assert.NoError(self.T(), err)
-	assert.Equal(self.T(), compiled[0].Query[1].Name, "Test.Artifact")
+	assert.Equal(self.T(), 1, len(compiled))
+	assert.Equal(self.T(), compiled[0].Query[0].Name, "Test.Artifact")
 }
 
 func (self *LauncherTestSuite) TestCompilingPermissions() {
@@ -684,7 +691,7 @@ sources:
 		ctx, self.ConfigObj, acl_manager, repository,
 		services.CompilerOptions{}, request)
 	assert.NoError(self.T(), err)
-	assert.Equal(self.T(), len(compiled[0].Query), 2)
+	assert.Equal(self.T(), len(compiled[0].Query), 1)
 }
 
 func (self *LauncherTestSuite) TestBasicPermissions() {
@@ -748,7 +755,7 @@ sources:
 		self.Ctx, self.ConfigObj, acl_manager, repository,
 		services.CompilerOptions{}, request)
 	assert.NoError(self.T(), err)
-	assert.Equal(self.T(), len(compiled[0].Query), 2)
+	assert.Equal(self.T(), len(compiled[0].Query), 1)
 }
 
 func (self *LauncherTestSuite) TestParameterTypes() {
@@ -1162,6 +1169,159 @@ sources:
 		json.MustMarshalIndent(fixture))
 }
 
+// Serves the request path back as the content and counts the hits.
+func newUploadServer() (*httptest.Server, *int64) {
+	var hits int64
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt64(&hits, 1)
+			_, _ = w.Write([]byte("content of " + r.URL.Path))
+		}))
+	return server, &hits
+}
+
+var testUploadArtifacts = []string{`
+name: Test.Artifact.UploadPrecondition
+precondition: |
+  SELECT * FROM scope() WHERE UploadValue = 'content of /inner'
+parameters:
+- name: UploadValue
+  type: upload
+sources:
+- query: |
+    SELECT UploadValue FROM scope()
+`, `
+name: Test.Artifact.UploadNested
+parameters:
+- name: UploadValue
+  type: upload
+sources:
+- query: |
+    SELECT UploadValue AS Inner
+    FROM Artifact.Test.Artifact.UploadPrecondition(
+      UploadValue=UploadValue, preconditions=TRUE)
+
+- query: |
+    SELECT UploadValue AS Inner
+    FROM Artifact.Test.Artifact.UploadPrecondition(
+      UploadValue=UploadValue, preconditions=FALSE)
+`, `
+name: Test.Artifact.UploadNestedRenamed
+parameters:
+- name: Rules
+  type: upload
+sources:
+- query: |
+    SELECT UploadValue AS Inner
+    FROM Artifact.Test.Artifact.UploadPrecondition(
+      UploadValue=Rules, preconditions=TRUE)
+
+- query: |
+    SELECT UploadValue AS Inner
+    FROM Artifact.Test.Artifact.UploadPrecondition(
+      UploadValue=Rules, preconditions=FALSE)
+`}
+
+// Collect the artifact through the client code path with the upload
+// parameter set to the URL, and wait for the expected number of rows.
+func (self *LauncherTestSuite) collectWithUpload(
+	repository services.Repository,
+	artifact, parameter, url string, expected_rows int) (
+	*actions_proto.VQLCollectorArgs, []*ordereddict.Dict) {
+
+	request := &flows_proto.ArtifactCollectorArgs{
+		Creator:   "UserX",
+		ClientId:  "C.1234",
+		Artifacts: []string{artifact},
+		Specs: []*flows_proto.ArtifactSpec{
+			{
+				Artifact: artifact,
+				Parameters: &flows_proto.ArtifactParameters{
+					Env: []*actions_proto.VQLEnv{
+						{Key: parameter, Value: url},
+					},
+				},
+			},
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	acl_manager := acl_managers.NullACLManager{}
+	launcher, err := services.GetLauncher(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	compiled, err := launcher.CompileCollectorArgs(
+		ctx, self.ConfigObj, acl_manager, repository,
+		services.CompilerOptions{}, request)
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), 1, len(compiled))
+
+	test_responder := responder.TestResponderWithFlowId(
+		self.ConfigObj, "F.TestUpload")
+	actions.VQLClientAction{}.StartQuery(
+		self.ConfigObj, ctx, test_responder, compiled[0])
+
+	var messages []*ordereddict.Dict
+	vtesting.WaitUntil(time.Second, self.T(), func() bool {
+		messages = getResponses(test_responder.Drain.Messages())
+		return len(messages) >= expected_rows
+	})
+	return compiled[0], messages
+}
+
+// The parameter preamble is prepended to the precondition, and the
+// client evaluates the precondition and then the sources in the same
+// scope, so the preamble runs twice. An upload parameter must still
+// be fetched exactly once and both the precondition and the sources
+// must see the downloaded content.
+func (self *LauncherTestSuite) TestUploadParameterWithPrecondition() {
+	server, hits := newUploadServer()
+	defer server.Close()
+
+	repository := self.LoadArtifacts(testUploadArtifacts...)
+	compiled, rows := self.collectWithUpload(repository,
+		"Test.Artifact.UploadPrecondition", "UploadValue",
+		server.URL+"/inner", 1)
+
+	assert.NotEqual(self.T(), "", compiled.Precondition)
+	assert.Equal(self.T(), 1, len(rows))
+	value, _ := rows[0].GetString("UploadValue")
+	assert.Equal(self.T(), "content of /inner", value)
+	assert.Equal(self.T(), int64(1), atomic.LoadInt64(hits))
+}
+
+// A wrapping artifact passes its upload parameter on to the wrapped
+// artifact through the Artifact() plugin. By then it holds the
+// content, so the wrapped artifact uses it as is and does not fetch
+// it again, whether or not its precondition runs and whatever the
+// caller named the parameter.
+func (self *LauncherTestSuite) TestUploadParameterArtifactPlugin() {
+	server, hits := newUploadServer()
+	defer server.Close()
+
+	repository := self.LoadArtifacts(testUploadArtifacts...)
+
+	for _, test_case := range []struct{ artifact, parameter string }{
+		{"Test.Artifact.UploadNested", "UploadValue"},
+		{"Test.Artifact.UploadNestedRenamed", "Rules"},
+	} {
+		atomic.StoreInt64(hits, 0)
+		_, rows := self.collectWithUpload(repository,
+			test_case.artifact, test_case.parameter,
+			server.URL+"/inner", 2)
+
+		assert.Equal(self.T(), 2, len(rows), test_case.artifact)
+		for _, row := range rows {
+			value, _ := row.GetString("Inner")
+			assert.Equal(self.T(), "content of /inner", value,
+				test_case.artifact)
+		}
+		assert.Equal(self.T(), int64(1), atomic.LoadInt64(hits),
+			test_case.artifact)
+	}
+}
+
 // Test that compiler rejects invalid artifacts
 func (self *LauncherTestSuite) TestInvalidArtifacts() {
 	artifact_definitions := []string{`
@@ -1290,7 +1450,7 @@ sources:
 		services.CompilerOptions{}, request)
 	assert.NoError(self.T(), err)
 	assert.Equal(self.T(), getReqName(compiled[0]), "Test.Artifact.Timeout")
-	assert.Equal(self.T(), compiled[0].Timeout, uint64(5))
+	assert.Equal(self.T(), compiled[0].Timeout, uint64(20))
 
 	assert.Equal(self.T(), getReqName(compiled[1]), "Test.Artifact.MaxRows")
 	assert.Equal(self.T(), compiled[1].Timeout, uint64(20))
@@ -1400,14 +1560,16 @@ func getReqName(in *actions_proto.VQLCollectorArgs) string {
 }
 
 func (self *LauncherTestSuite) TestDelete() {
-	assert.Retry(self.T(), 10, time.Second, self._TestDelete)
-}
+	t := self.T()
 
-func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	launcher, err := services.GetLauncher(self.ConfigObj)
 	assert.NoError(t, err)
 
 	flow_id := "F.FlowId123"
+
+	// Get a unique client so we start with a fresh client record.
+	client_id := fmt.Sprintf("C.%d", utils.GetId())
+	self.CreateClient(client_id)
 	user := "admin"
 
 	manager, _ := services.GetRepositoryManager(self.ConfigObj)
@@ -1417,8 +1579,10 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	defer utils.SetFlowIdForTests(flow_id)()
 
 	res, err := launcher.GetFlows(self.Ctx, self.ConfigObj,
-		constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
-		result_sets.ResultSetOptions{}, 0, 10)
+		client_id,
+		result_sets.ResultSetOptions{},
+		services.GetFlowOptions{},
+		0, 10)
 	assert.NoError(t, err)
 	assert.Equal(t, 0, len(res.Items))
 
@@ -1427,15 +1591,17 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 		self.Ctx, self.ConfigObj, acl_manager,
 		repository, &flows_proto.ArtifactCollectorArgs{
 			Creator:   user,
-			ClientId:  constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+			ClientId:  client_id,
 			Artifacts: []string{"Generic.Client.Info"},
 		}, utils.SyncCompleter)
 
 	assert.NoError(t, err)
 
 	res, err = launcher.GetFlows(self.Ctx, self.ConfigObj,
-		constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
-		result_sets.ResultSetOptions{}, 0, 10)
+		client_id,
+		result_sets.ResultSetOptions{},
+		services.GetFlowOptions{},
+		0, 10)
 	assert.NoError(t, err)
 	assert.Equal(t, len(res.Items), 1)
 	assert.Equal(t, res.Items[0].SessionId, flow_id)
@@ -1443,7 +1609,7 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	// Now delete the flow asynchronously
 	_, err = launcher.Storage().DeleteFlow(
 		self.Ctx, self.ConfigObj,
-		constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+		client_id,
 		flow_id, constants.PinnedServerName,
 		services.DeleteFlowOptions{
 			ReallyDoIt: true,
@@ -1452,7 +1618,7 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	assert.NoError(t, err)
 
 	// Index is not updated yet
-	idx := self.getIndex(constants.VELOCIRAPTOR_SERVER_CLIENT_ID)
+	idx := self.getIndex(client_id)
 	assert.Equal(t, len(idx), 1)
 	idx_flow_id, _ := idx[0].GetString("FlowId")
 	assert.Equal(t, flow_id, idx_flow_id)
@@ -1464,14 +1630,18 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	// index is out of step).
 	vtesting.WaitUntil(10*time.Second, t, func() bool {
 		// Force the housekeep thread to run immediately.
-		launcher.Storage().(*launcher_mod.FlowStorageManager).
-			RemoveFlowsFromJournal(self.Ctx, self.ConfigObj)
+		storage := launcher.Storage().(*launcher_mod.FlowStorageManager)
+
+		storage.DeletionManager.RebuildPendingIndexes(
+			self.Ctx, self.ConfigObj, storage)
 
 		datastore.FlushDatastore(self.ConfigObj)
 
 		res, err = launcher.GetFlows(self.Ctx, self.ConfigObj,
-			constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
-			result_sets.ResultSetOptions{}, 0, 10)
+			client_id,
+			result_sets.ResultSetOptions{},
+			services.GetFlowOptions{},
+			0, 10)
 		assert.NoError(t, err)
 		time.Sleep(time.Second)
 		return len(res.Items) == 0
@@ -1483,7 +1653,7 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 		self.Ctx, self.ConfigObj, acl_manager,
 		repository, &flows_proto.ArtifactCollectorArgs{
 			Creator:   user,
-			ClientId:  constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+			ClientId:  client_id,
 			Artifacts: []string{"Generic.Client.Info"},
 		}, utils.SyncCompleter)
 	assert.NoError(t, err)
@@ -1492,8 +1662,8 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	// Now delete the flow synchronously
 	_, err = launcher.Storage().DeleteFlow(
 		self.Ctx, self.ConfigObj,
-		constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
-		flow_id, constants.PinnedServerName,
+		client_id,
+		new_flow_id, constants.PinnedServerName,
 		services.DeleteFlowOptions{
 			ReallyDoIt: true,
 			Sync:       true,
@@ -1503,7 +1673,7 @@ func (self *LauncherTestSuite) _TestDelete(t *assert.R) {
 	datastore.FlushDatastore(self.ConfigObj)
 
 	// This time the index is reset immediately.
-	idx = self.getIndex(constants.VELOCIRAPTOR_SERVER_CLIENT_ID)
+	idx = self.getIndex(client_id)
 	assert.Equal(t, len(idx), 0)
 }
 
@@ -1523,6 +1693,40 @@ func (self *LauncherTestSuite) getIndex(client_id string) (
 		res = append(res, r)
 	}
 	return res
+}
+
+func (self *LauncherTestSuite) TestScheduleHugeArtifact() {
+	t := self.T()
+
+	flow_id := "F.FlowIdHuge"
+
+	launcher, err := services.GetLauncher(self.ConfigObj)
+	assert.NoError(t, err)
+
+	repository := self.LoadArtifacts(DependentArtifacts...)
+	acl_manager := acl_managers.NullACLManager{}
+
+	defer utils.SetFlowIdForTests(flow_id)()
+
+	_, err = launcher.ScheduleArtifactCollection(
+		self.Ctx, self.ConfigObj, acl_manager,
+		repository, &flows_proto.ArtifactCollectorArgs{
+			Creator:   "admin",
+			ClientId:  constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+			Artifacts: []string{"Test.Artifact"},
+			Specs: []*flows_proto.ArtifactSpec{{
+				Artifact: "Test.Artifact",
+				Parameters: &flows_proto.ArtifactParameters{
+					Env: []*actions_proto.VQLEnv{{
+						Key:   "Foo",
+						Value: strings.Repeat("Hello", 1024*1024),
+					}},
+				},
+			}},
+		}, utils.SyncCompleter)
+
+	assert.Error(t, err)
+	assert.True(self.T(), errors.Is(err, utils.MemoryError))
 }
 
 func TestLauncher(t *testing.T) {

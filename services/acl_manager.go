@@ -76,6 +76,7 @@ func SetPolicy(
 	return acl_manager.SetPolicy(config_obj, principal, acl_obj)
 }
 
+// Check the user against **all** of the permissions
 func CheckAccess(
 	config_obj *config_proto.Config,
 	principal string,
@@ -100,7 +101,7 @@ func CheckAccessWithToken(
 	// Requested permission
 	switch permission {
 
-	case acls.ANY_QUERY:
+	case acls.API_QUERY:
 		return token.AnyQuery, nil
 
 	case acls.PUBLISH:

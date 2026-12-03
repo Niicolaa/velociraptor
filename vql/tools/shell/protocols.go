@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 
+	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/types"
 )
@@ -61,9 +62,30 @@ func (self *SessionQuery) Eval(
 func (self *ShellSession) Close() {
 	self.owner.Remove(self.Name)
 
+	// Stop new writes
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+
+	// Close pipes
 	self.stdin.Close()
-	self.cancel()
-	self.wg.Wait()
-	self.command.Wait()
-	close(self.output)
+	close(self.input)
+}
+
+type ShellSessionBool struct{}
+
+func (self ShellSessionBool) Applicable(a types.Any) bool {
+	_, ok := a.(*ShellSession)
+	return ok
+}
+
+func (self ShellSessionBool) Bool(ctx context.Context, scope vfilter.Scope, a types.Any) bool {
+	return true
+}
+
+func init() {
+	vql_subsystem.RegisterProtocol(ShellSessionBool{})
 }

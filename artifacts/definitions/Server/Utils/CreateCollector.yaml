@@ -16,7 +16,7 @@ parameters:
     type: choices
     choices:
       - Windows
-      - Windows_x86
+      - WindowsArm64
       - Linux
       - MacOS
       - MacOSArm
@@ -30,7 +30,7 @@ parameters:
 
   - name: encryption_scheme
     description: |
-      Encryption scheme to use. Currently supported are Password, X509 or PGP
+      Encryption scheme to use. Currently supported are Password or X509
 
   - name: encryption_args
     description: |
@@ -327,7 +327,7 @@ parameters:
 
          -- For X509 encryption we use a random session password.
          SELECT join(array=RandomPassword.A) as Pass From scope()
-         WHERE encryption_scheme =~ "pgp|x509"
+         WHERE encryption_scheme =~ "x509"
           AND log(message="I will generate a container password using the %v scheme",
                   args=encryption_scheme)
 
@@ -350,7 +350,7 @@ parameters:
           then=dict(
              EncryptedPass=pk_encrypt(data=pass[0].Pass,
                 public_key=encryption_args.public_key,
-             scheme=encryption_scheme),
+                scheme=encryption_scheme),
           Scheme=encryption_scheme,
           PublicKey=encryption_args.public_key))
 
@@ -433,7 +433,7 @@ export: |
     "properties": {
         "OS": {
            "description": "OS Target to use",
-           "enum": ["Generic", "Windows", "Linux", "Windows_x86", "MacOS", "MacOSArm"],
+           "enum": ["Generic", "Windows", "Linux", "WindowsArm64", "MacOS", "MacOSArm"],
            "default": "Generic"
         },
         "Artifacts": {
@@ -455,7 +455,7 @@ export: |
            "enum": ["ZIP", "GCS", "S3", "Azure", "SMBShare", "SFTP", "WebDAV"]
         },
         "EncryptionScheme": {
-           "enum": ["None", "X509", "Password", "PGP"],
+           "enum": ["None", "X509", "Password"],
            "default": "None"
         },
         "EncryptionArgs": {
@@ -683,7 +683,7 @@ sources:
       // Choose the right target binary depending on the target OS
       LET tool_name = SELECT * FROM switch(
        a={ SELECT "VelociraptorWindows" AS Type FROM scope() WHERE OS = "Windows"},
-       b={ SELECT "VelociraptorWindows_x86" AS Type FROM scope() WHERE OS = "Windows_x86"},
+       b={ SELECT "VelociraptorWindowsArm64" AS Type FROM scope() WHERE OS = "WindowsArm64"},
        c={ SELECT "VelociraptorLinux" AS Type FROM scope() WHERE OS = "Linux"},
        d={ SELECT "VelociraptorCollector" AS Type FROM scope() WHERE OS = "MacOS"},
        e={ SELECT "VelociraptorCollector" AS Type FROM scope() WHERE OS = "MacOSArm"},

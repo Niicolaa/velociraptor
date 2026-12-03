@@ -41,9 +41,13 @@ class Notebooks extends React.Component {
     componentWillUnmount() {
         this.source.cancel();
         clearInterval(this.interval);
+        this.unmounted = true;
     }
 
     updateVersion = ()=>{
+        if(this.unmounted) {
+            return;
+        }
         this.setState({version: this.state.version+1});
         let notebook_id = this.state.selected_notebook &&
             this.state.selected_notebook.notebook_id;
@@ -61,6 +65,10 @@ class Notebooks extends React.Component {
     }
 
     setSelectedNotebook = (notebook_id) => {
+        if(notebook_id === "new") {
+            return;
+        }
+
         // Fetch the data again with more details this time
         this.source.cancel();
         this.source = CancelToken.source();
@@ -87,9 +95,7 @@ class Notebooks extends React.Component {
                 let selected_notebook_id = selected_notebook.notebook_id;
 
                 let current_selected_notebook = this.state.selected_notebook || {};
-
-                // Only modify the notebook if it has changed
-                if (selected_notebook.modified_time != current_selected_notebook.modified_time) {
+                if (selected_notebook.version != current_selected_notebook.version) {
                     this.setState({
                         selected_notebook: selected_notebook,
                         loading: false});
@@ -98,6 +104,14 @@ class Notebooks extends React.Component {
                     setItem(schema.CurrentNotebookIdKey, selected_notebook_id);
                 }
             }
+
+        }).catch(response=>{
+            let status = response.response && response.response.status;
+            if(status === 404) {
+                setItem(schema.CurrentNotebookIdKey, "");
+                this.props.history.push("/notebooks");
+            };
+
         });
     };
 

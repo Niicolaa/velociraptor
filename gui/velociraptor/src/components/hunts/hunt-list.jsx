@@ -70,6 +70,10 @@ class ModifyHuntDialog extends React.Component {
 
         // Tags to be assigned to the hunt
         tags: [],
+
+        // Take a snapshot of the hunt. We compare the updated status
+        // to this snapshot to figure out the mutation.
+        hunt: {},
     }
 
     // Fetch all available tags to prefill the selector box.
@@ -85,7 +89,10 @@ class ModifyHuntDialog extends React.Component {
                     let hunt = this.props.hunt;
                     if(hunt) {
                         let tags = this.props.hunt.tags || [];
-                        this.setState({tags: [...tags]});
+                        this.setState({
+                            tags: [...tags],
+                            hunt: this.props.hunt,
+                        });
                     }
                 };
         });
@@ -94,6 +101,11 @@ class ModifyHuntDialog extends React.Component {
     componentDidMount = () => {
         this.source = CancelToken.source();
         this.getTags();
+        let tags = this.props.hunt && this.props.hunt.tags;
+        this.setState({
+            tags: tags || [],
+            hunt: this.props.hunt,
+        });
     }
 
     componentWillUnmount() {
@@ -117,9 +129,17 @@ class ModifyHuntDialog extends React.Component {
 
         if (!hunt_id) { return; };
 
+        let tags = this.state.tags;
+        let old_tags = this.props.hunt.tags;
+
+        // The user wants to completely clear the tags.
+        if(tags.length == 0 && old_tags.length > 0) {
+            tags = ["-"];  // Special label means clear all.
+        }
+
         api.post("v1/ModifyHunt", {
             description: description,
-            tags: this.state.tags,
+            tags: tags,
             expires: this.getExpiryEpoch() * 1000000,
             hunt_id: hunt_id,
         }, this.source.token).then((response) => {
@@ -128,6 +148,10 @@ class ModifyHuntDialog extends React.Component {
     }
 
     render() {
+        if(_.isEmpty(this.state.hunt)) {
+            return <></>;
+        }
+
         let description = this.state.description || this.props.hunt.hunt_description;
         let expires = this.getExpiryEpoch();
         let now = Date.now() / 1000;
@@ -136,8 +160,8 @@ class ModifyHuntDialog extends React.Component {
             return {value: x, label: x};
         });
 
-        let tag_defaults = _.map(this.state.tags,
-                                 x=>{return {value: x, label: x};});
+        let tag_defaults = _.map(
+            this.state.tags, x=>{return {value: x, label: x};});
 
         return <Modal show={true}
                       size="lg"
@@ -382,11 +406,34 @@ class HuntList extends React.Component {
             let name = this.props.match && this.props.match.params &&
                 this.props.match.params.tab;
 
+            let params_json = this.props.match && this.props.match.params &&
+                this.props.match.params.params_json;
+            let flow_params = {};
+
+            if(params_json) {
+                try {
+                    flow_params = JSON.parse(
+                        decodeURIComponent(params_json));
+                } catch(e) {
+                    console.log("Error parsing params_json ", e, params_json);
+                };
+            }
+
+            let specs = flow_params.specs || {};
+            if(_.isEmpty(specs)) {
+                specs[name] = {};
+            }
+
+            let env = _.map(specs[name], (v, k)=>{
+                return {key: k, value: str(v)};
+            });
+
             this.setState({
                 showCopyWizard: true,
                 full_selected_hunt: {
                     start_request: {
                         artifacts: [name],
+                        specs: [{artifact: name, parameters: {env: env}}],
                     },
                 },
             });
@@ -525,6 +572,7 @@ class HuntList extends React.Component {
 
         api.get("v1/GetHunt", {
             hunt_id: hunt_id,
+            include_request: true,
         }, this.source.token).then((response) => {
             if (response.cancel) return;
 
@@ -902,4 +950,21 @@ const huntRowRenderer = self=>{
             });
         },
     };
+};
+
+
+const str = x=>{
+    if(_.isNumber(x)) {
+        return x.toString();
+    }
+
+    if(_.isString(x)) {
+        return x;
+    };
+
+    if(_.isUndefined(x)) {
+        return x;
+    }
+
+    return JSON.stringify(x);
 };

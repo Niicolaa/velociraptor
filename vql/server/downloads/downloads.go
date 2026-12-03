@@ -320,7 +320,7 @@ func downloadFlowToZip(
 	client_info, err := client_info_manager.Get(ctx, client_id)
 	if err != nil {
 		client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
-		client_info.ClientId = client_id
+		client_info.ClientId = utils.ClientIdFromSource(client_id)
 	}
 
 	err = zip_writer.WriteJSON(
@@ -337,7 +337,11 @@ func downloadFlowToZip(
 	}
 
 	flow_details, err := launcher.GetFlowDetails(
-		ctx, config_obj, services.GetFlowOptions{},
+		ctx, config_obj,
+		services.GetFlowOptions{
+			// Get the full request so we can export it.
+			Request: true,
+		},
 		client_id, flow_id)
 	if err == nil {
 		err = zip_writer.WriteJSON(
@@ -348,7 +352,7 @@ func downloadFlowToZip(
 		}
 	}
 
-	flow_requests, err := launcher.Storage().GetFlowRequests(
+	flow_requests, err := launcher.Storage().GetFlowTasks(
 		ctx, config_obj, client_id, flow_id, 0, 100)
 	if err == nil {
 		err = zip_writer.WriteJSON(
@@ -370,11 +374,9 @@ func downloadFlowToZip(
 	// Copy artifact results
 	if flow_details != nil && flow_details.Context != nil {
 		for _, name := range flow_details.Context.ArtifactsWithResults {
-			artifact_path_manager, err := artifacts.NewArtifactPathManager(ctx,
-				config_obj, client_id, flow_id, name)
-			if err != nil {
-				continue
-			}
+			// Here we only export client artifacts
+			artifact_path_manager := artifacts.NewArtifactPathManagerWithMode(
+				config_obj, client_id, flow_id, name, artifact_modes.MODE_CLIENT)
 
 			err = copyResultSetIntoContainer(ctx, config_obj, zip_writer, format,
 				artifact_path_manager.Path(), prefix.AddChild("results", name))
@@ -408,8 +410,12 @@ func copyUploadFiles(
 	reader, err := result_sets.NewResultSetReader(file_store_factory,
 		flow_path_manager.UploadMetadata())
 	if err != nil {
+		if utils.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
+	defer reader.Close()
 
 	output_chan := make(chan vfilter.Row)
 
@@ -675,6 +681,9 @@ func copyResultSetIntoContainer(
 	file_store_factory := file_store.GetFileStore(config_obj)
 	reader, err := result_sets.NewResultSetReader(file_store_factory, src)
 	if err != nil {
+		if utils.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
 	defer reader.Close()
@@ -689,9 +698,7 @@ func copyResultSetIntoContainer(
 		return
 	}
 
-	json.ConvertJSONL(buf_chan, json_writer, csv_writer, nil)
-
-	return nil
+	return json.ConvertJSONL(buf_chan, json_writer, csv_writer, nil)
 }
 
 func getWriters(
@@ -771,7 +778,12 @@ func createHuntDownloadFile(
 		return nil, err
 	}
 
-	hunt_details, pres := hunt_dispatcher.GetHunt(ctx, hunt_id)
+	hunt_details, pres := hunt_dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			// Need to get the request so we can store the full hunt
+			// object in the download file.
+			Request: true,
+		}, hunt_id)
 	if !pres {
 		fd.Close()
 		return nil, errors.New("Hunt not found")
@@ -958,13 +970,16 @@ func generateCombinedResults(
 				fqdn = api_client.OsInfo.Fqdn
 			}
 
-			json.ConvertJSONL(buf_chan, json_writer, csv_writer,
+			err = json.ConvertJSONL(buf_chan, json_writer, csv_writer,
 				ordereddict.NewDict().
 					Set("FlowId", flow_id).
 					Set("ClientId", client_id).
 					Set("Fqdn", fqdn))
 
 			reader.Close()
+			if err != nil {
+				return err
+			}
 		}
 	}
 

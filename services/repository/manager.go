@@ -2,14 +2,13 @@ package repository
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/Velocidex/yaml/v2"
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/artifacts/assets"
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
@@ -21,6 +20,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 type RepositoryManager struct {
@@ -34,8 +34,9 @@ type RepositoryManager struct {
 
 func (self *RepositoryManager) NewRepository() services.Repository {
 	result := &Repository{
-		Data:     make(map[string]*artifacts_proto.Artifact),
-		metadata: self.metadata,
+		Data:       make(map[string]*artifacts_proto.Artifact),
+		config_obj: self.config_obj,
+		metadata:   self.metadata,
 	}
 
 	return result
@@ -178,7 +179,8 @@ func (self *RepositoryManager) SetArtifactMetadata(
 				Set("op", "metadata").
 				Set("metadata", metadata).
 				Set("id", self.id),
-		}, artifacts.ARTIFACT_MODIFICATION)
+		}, artifacts.ARTIFACT_MODIFICATION.
+			WithSuperUser().WithFrom(principal))
 
 	return err
 }
@@ -221,9 +223,18 @@ func (self *RepositoryManager) SetArtifactFile(
 
 	// This should only be triggered if something weird happened.
 	if !strings.HasPrefix(artifact_definition.Name, required_prefix) {
-		return nil, errors.New(
-			"Modified or custom artifacts must start with '" +
-				required_prefix + "'")
+		return nil, fmt.Errorf(
+			"Modified or custom artifacts must start with '%s'",
+			required_prefix)
+	}
+
+	// Check impersonation - an artifact can only impersonate the
+	// calling user.
+	if artifact_definition.Impersonate != "" &&
+		principal != utils.GetSuperuserName(config_obj) &&
+		!utils.UsernamesEqual(principal, artifact_definition.Impersonate) {
+		return nil, fmt.Errorf(
+			"Artifact can only impersonate calling user '%v'", principal)
 	}
 
 	// Load the new artifact into the global repo so it is
@@ -281,7 +292,8 @@ func (self *RepositoryManager) SetArtifactFile(
 				Set("definition", definition).
 				Set("id", self.id),
 		},
-		artifacts.ARTIFACT_MODIFICATION)
+		artifacts.ARTIFACT_MODIFICATION.
+			WithSuperUser().WithFrom(principal))
 
 	return artifact, err
 }
@@ -327,7 +339,8 @@ func (self *RepositoryManager) DeleteArtifactFile(
 				Set("op", "delete").
 				Set("id", self.id),
 		},
-		artifacts.ARTIFACT_MODIFICATION)
+		artifacts.ARTIFACT_MODIFICATION.
+			WithSuperUser().WithFrom(principal))
 
 	if err != nil {
 		return err
@@ -371,8 +384,9 @@ func _newRepositoryManager(
 
 	global_repository := &Repository{
 		// Artifact name -> definition
-		Data:     make(map[string]*artifacts_proto.Artifact),
-		metadata: NewMetadataManager(ctx, config_obj),
+		Data:       make(map[string]*artifacts_proto.Artifact),
+		config_obj: config_obj,
+		metadata:   NewMetadataManager(ctx, config_obj),
 	}
 
 	// Start the metadata housekeeping loop.
@@ -551,11 +565,21 @@ func LoadWellKnownArtifacts(ctx context.Context,
 		_, pres := global_repository.Get(
 			ctx, config_obj, wk.ArtifactName)
 		if !pres {
-			_, err := global_repository.LoadProto(&artifacts_proto.Artifact{
-				Name:        wk.ArtifactName,
+			artifact_name, source_name := paths.SplitFullSourceName(wk.ArtifactName)
+			psuedo_artifact := &artifacts_proto.Artifact{
+				Name:        artifact_name,
 				Type:        wk.ArtifactType.String(),
 				Description: "Internal Artifact - Do not use",
-			}, services.ArtifactOptions{
+			}
+
+			if source_name != "" {
+				psuedo_artifact.Sources = append(psuedo_artifact.Sources,
+					&artifacts_proto.ArtifactSource{
+						Name: source_name,
+					})
+			}
+
+			_, err := global_repository.LoadProto(psuedo_artifact, services.ArtifactOptions{
 				ArtifactIsBuiltIn:    true,
 				ArtifactIsCompiledIn: true,
 			})

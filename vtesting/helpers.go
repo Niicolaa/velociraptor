@@ -23,10 +23,13 @@ package vtesting
 import (
 	"io/ioutil"
 	"runtime/debug"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/vfilter/types"
 )
@@ -83,6 +86,23 @@ func WaitUntil(deadline time.Duration, t TestFailer, cb func() bool) {
 	t.Fatalf("Timed out " + string(debug.Stack()))
 }
 
+func WaitUntilWithError(deadline time.Duration, t TestFailer, cb func() bool, error_cb func() string) {
+	// Use the real time for this because the time is likely to be
+	// mocked in tests and we need to really wait here.
+	end_time := time.Now().Add(deadline)
+
+	for end_time.After(time.Now()) {
+		ok := cb()
+		if ok {
+			return
+		}
+
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	t.Fatalf("Timed out: %v\n%v", error_cb(), string(debug.Stack()))
+}
+
 func RunPlugin(in <-chan types.Row) []types.Row {
 	result := make([]types.Row, 0)
 	for row := range in {
@@ -90,4 +110,48 @@ func RunPlugin(in <-chan types.Row) []types.Row {
 	}
 
 	return result
+}
+
+type RowCollector struct {
+	mu   sync.Mutex
+	rows []*ordereddict.Dict
+}
+
+func (self *RowCollector) Push(row *ordereddict.Dict) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.rows = append(self.rows, row)
+}
+
+func (self *RowCollector) Get() []*ordereddict.Dict {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	return self.rows[:]
+}
+
+func (self *RowCollector) Reset() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.rows = nil
+}
+
+func (self *RowCollector) Len() int {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	return len(self.rows)
+}
+
+func (self *RowCollector) Sort() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	sort.Slice(self.rows, func(i, j int) bool {
+		ps1, _ := self.rows[i].MarshalJSON()
+		ps2, _ := self.rows[j].MarshalJSON()
+		return string(ps1) < string(ps2)
+	})
 }

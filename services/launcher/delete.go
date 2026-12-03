@@ -11,6 +11,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/alitto/pond/v2"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
@@ -32,13 +33,23 @@ func (self *FlowStorageManager) DeleteFlow(
 	options services.DeleteFlowOptions) (
 	[]*services.DeleteFlowResponse, error) {
 
+	// Allow deleting events from artifacts that are no longer
+	// registered.
+	mode := artifact_modes.MODE_CLIENT
+	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		mode = artifact_modes.MODE_SERVER
+	}
+
 	launcher, err := services.GetLauncher(config_obj)
 	if err != nil {
 		return nil, err
 	}
 
 	collection_details, err := launcher.GetFlowDetails(
-		ctx, config_obj, services.GetFlowOptions{},
+		ctx, config_obj, services.GetFlowOptions{
+			// No need for the full request object
+			Request: false,
+		},
 		client_id, flow_id)
 	if err != nil {
 		return nil, err
@@ -71,8 +82,10 @@ func (self *FlowStorageManager) DeleteFlow(
 		ctx:          ctx,
 		config_obj:   config_obj,
 		seen:         make(map[string]bool),
-		pool:         pond.NewPool(100),
+		pool:         pond.NewPool(100, pond.WithContext(ctx)),
 	}
+
+	// Delete the uploads if they are there.
 	file_store_factory := file_store.GetFileStore(config_obj)
 	reader, err := result_sets.NewResultSetReader(
 		file_store_factory, flow_path_manager.UploadMetadata())
@@ -104,11 +117,8 @@ func (self *FlowStorageManager) DeleteFlow(
 
 	// Remove all result sets from artifacts.
 	for _, artifact_name := range collection_context.ArtifactsWithResults {
-		path_manager, err := artifact_paths.NewArtifactPathManager(ctx,
-			config_obj, client_id, flow_id, artifact_name)
-		if err != nil {
-			continue
-		}
+		path_manager := artifact_paths.NewArtifactPathManagerWithMode(
+			config_obj, client_id, flow_id, artifact_name, mode)
 
 		result_path, err := path_manager.GetPathForWriting()
 		if err != nil {
@@ -127,36 +137,23 @@ func (self *FlowStorageManager) DeleteFlow(
 	r.emit_notebook("Notebook", flow_path_manager.Notebook())
 
 	if options.ReallyDoIt {
-		// User specified the flow must be removed immediately.
-		if options.Sync {
-			err = self.RemoveClientFlowsFromIndex(
-				ctx, config_obj, client_id, map[string]bool{
-					flow_id: true,
-				})
-		} else {
-			// Otherwise we just mark the index as pending a rebuild
-			// and move on.
-			err = self.writeFlowJournal(config_obj, client_id, flow_id)
-		}
-	}
-	r.wait()
+		self.DeletionManager.DeleteFlow(
+			ctx, config_obj, self, client_id, flow_id, options.Sync)
 
-	// Wait for all the deletions to finish then delete anything left
-	// over that we missed. This should help trap future missed items
-	if options.ReallyDoIt {
+		r.wait()
+
+		// Wait for all the deletions to finish then delete anything
+		// left over that we missed. This should help trap future
+		// missed items
 		r.reset()
+
 		r.emit_walk_fs("Unknown",
 			flow_path_manager.Path().AsFilestorePath().
 				SetType(api.PATH_TYPE_FILESTORE_ANY))
-		r.wait()
 	}
+	r.wait()
 
-	// Sort responses to keep output stable
-	sort.Slice(r.responses, func(i, j int) bool {
-		return r.responses[i].Id < r.responses[j].Id
-	})
-
-	return r.responses, err
+	return r.get_responses(), nil
 }
 
 type reporter struct {
@@ -170,11 +167,24 @@ type reporter struct {
 	pool         pond.Pool
 }
 
+func (self *reporter) get_responses() []*services.DeleteFlowResponse {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	// Sort responses to keep output stable
+	sort.Slice(self.responses, func(i, j int) bool {
+		return self.responses[i].Id < self.responses[j].Id
+	})
+
+	return self.responses[:]
+}
+
 func (self *reporter) reset() {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	self.pool = pond.NewPool(10)
+	self.pool = pond.NewPool(10,
+		pond.WithContext(self.ctx))
 }
 
 func (self *reporter) wait() {
@@ -187,22 +197,65 @@ func (self *reporter) wait() {
 
 func (self *reporter) emit_ds(
 	item_type string, target api.DSPathSpec) {
-	self.emit(item_type, target.String(), func() error {
-		db, err := datastore.GetDB(self.config_obj)
-		if err != nil {
-			return err
-		}
-		return db.DeleteSubject(self.config_obj, target)
-	})
+
+	self.emit(item_type, target.String(),
+		func(do_it bool) (*ordereddict.Dict, error) {
+			db, err := datastore.GetDB(self.config_obj)
+			if err != nil {
+				return nil, err
+			}
+
+			utils.DlvBreak()
+
+			// Check if the file is actually there
+			stat, err := db.Stat(self.config_obj, target)
+			if err != nil {
+				return nil, utils.SkipError
+			}
+
+			data := ordereddict.NewDict().
+				Set("VFSPath", target).
+				Set("Type", target.Type().String()).
+				Set("Size", stat.Size).
+				Set("ModTime", stat.ModTime())
+
+			if !do_it {
+				return data, nil
+			}
+			return data, db.DeleteSubject(self.config_obj, target)
+		})
 }
 
 func (self *reporter) emit_result_set(
 	item_type string, target api.FSPathSpec) {
 
-	self.emit(item_type, target.String(), func() error {
-		file_store_factory := file_store.GetFileStore(self.config_obj)
-		return result_sets.DeleteResultSet(file_store_factory, target)
-	})
+	self.emit(item_type, target.String(),
+		func(do_it bool) (*ordereddict.Dict, error) {
+			file_store_factory := file_store.GetFileStore(self.config_obj)
+			rs_reader, err := result_sets.NewResultSetReader(
+				file_store_factory, target)
+			if err != nil {
+				return nil, utils.SkipError
+			}
+
+			data := ordereddict.NewDict().
+				Set("VFSPath", target).
+				Set("Type", "ResultSet")
+
+			stats := rs_reader.Stats()
+			data = data.
+				Set("Rows", stats.Rows).
+				Set("ModTime", stats.ModTime).
+				Set("Size", stats.UncompressedSize).
+				Set("CompressedSize", stats.CompressedSize)
+
+			if !do_it {
+				return data, nil
+			}
+
+			return data, result_sets.DeleteResultSet(
+				file_store_factory, target)
+		})
 }
 
 func (self *reporter) emit_notebook(
@@ -280,10 +333,34 @@ func (self *reporter) emit_walk_fs(
 func (self *reporter) emit_bulk_file(
 	item_type string, target api.FSPathSpec) {
 
-	self.emit(item_type, target.String(), func() error {
-		file_store_factory := file_store.GetFileStore(self.config_obj)
-		return file_store.DeleteBulkFile(file_store_factory, target)
-	})
+	self.emit(item_type, target.String(),
+		func(do_it bool) (*ordereddict.Dict, error) {
+			file_store_factory := file_store.GetFileStore(self.config_obj)
+			stat, err := file_store_factory.StatFile(target)
+			if err != nil {
+				return nil, err
+			}
+
+			compressed_size := stat.Size()
+			compressed_fd, ok := stat.(api.CompressedFileInfo)
+			if ok {
+				compressed_size = compressed_fd.RawSize()
+			}
+
+			data := ordereddict.NewDict().
+				Set("VFSPath", target.String()).
+				Set("Type", target.Type().String()).
+				Set("Size", stat.Size()).
+				Set("CompressedSize", compressed_size).
+				Set("LastModified", stat.ModTime())
+
+			if !do_it {
+				return data, nil
+			}
+
+			return data, file_store.DeleteBulkFile(
+				file_store_factory, target)
+		})
 }
 
 func (self *reporter) should_do_it() bool {
@@ -318,7 +395,7 @@ func (self *reporter) add_response(response *services.DeleteFlowResponse) {
 
 func (self *reporter) emit(
 	item_type string, client_path string,
-	deleter func() error) {
+	deleter func(do_it bool) (*ordereddict.Dict, error)) {
 
 	if self.deduplicate(client_path) {
 		return
@@ -329,18 +406,20 @@ func (self *reporter) emit(
 	self.pool.Submit(func() {
 		var error_message string
 
-		if self.should_do_it() {
-			err := deleter()
-			if err != nil {
-				error_message = fmt.Sprintf(
-					"Error deleting %v: %v", client_path, err)
-			}
+		data, err := deleter(self.should_do_it())
+		if err == utils.SkipError {
+			return
+		}
+
+		if err != nil {
+			error_message = fmt.Sprintf(
+				"Error deleting %v: %v", client_path, err)
 		}
 
 		self.add_response(&services.DeleteFlowResponse{
 			Id:    id,
 			Type:  item_type,
-			Data:  ordereddict.NewDict().Set("VFSPath", client_path),
+			Data:  data,
 			Error: error_message,
 		})
 	})
@@ -359,12 +438,11 @@ func (self *Launcher) DeleteEvents(
 	options services.DeleteFlowOptions) (
 	[]*services.DeleteFlowResponse, error) {
 
-	mode, err := artifact_paths.GetArtifactMode(ctx, config_obj, artifact)
-	if err != nil {
-		return nil, err
-	}
-	if !artifact_modes.IsEvent(mode) {
-		return nil, fmt.Errorf("Artifact %v is not an event artifact", artifact)
+	// Allow deleting events from artifacts that are no longer
+	// registered.
+	mode := artifact_modes.MODE_CLIENT_EVENT
+	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		mode = artifact_modes.MODE_SERVER_EVENT
 	}
 
 	path_manager := artifact_paths.NewArtifactPathManagerWithMode(
@@ -403,11 +481,9 @@ func (self *Launcher) DeleteEvents(
 		}
 	}
 
-	log_path_manager, err := artifact_paths.NewArtifactLogPathManager(ctx,
-		config_obj, client_id, "", artifact)
-	if err != nil {
-		return nil, err
-	}
+	log_path_manager := artifact_paths.NewArtifactLogPathManagerWithMode(
+		config_obj, client_id, "", artifact, mode)
+
 	for _, f := range log_path_manager.GetAvailableFiles(ctx) {
 		if f.EndTime.After(start_time) &&
 			f.StartTime.Before(end_time) {

@@ -26,7 +26,6 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/accessors"
-	"www.velocidex.com/golang/velociraptor/accessors/file"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/config"
 	"www.velocidex.com/golang/velociraptor/file_store/csv"
@@ -191,6 +190,13 @@ func (self _WatchCSVPlugin) Call(
 			return
 		}
 
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("watch_csv: %s", err.Error())
+			return
+		}
+
 		event_channel := make(chan vfilter.Row)
 
 		config_obj, ok := vql_subsystem.GetServerConfig(scope)
@@ -226,8 +232,10 @@ func (self _WatchCSVPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap)
 		Name: "watch_csv",
 		Doc: "Watch a CSV file and stream events from it. " +
 			"Note: This is an event plugin which does not complete.",
-		ArgType:  type_map.AddType(scope, &ParseCSVPluginArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		ArgType: type_map.AddType(scope, &ParseCSVPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -263,13 +271,6 @@ func (self WriteCSVPlugin) Call(
 			err := vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_WRITE)
 			if err != nil {
 				scope.Log("write_csv: %s", err)
-				return
-			}
-
-			// Make sure we are allowed to write there.
-			err = file.CheckPrefix(arg.Filename)
-			if err != nil {
-				scope.Log("write_csv: %v", err)
 				return
 			}
 

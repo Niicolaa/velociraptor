@@ -81,6 +81,11 @@ var (
 			Help: "Total number of bytes writen on the delegate filestore",
 		})
 
+	metricConcurrency = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "memcache_filestore_writer_concurrency",
+		Help: "The total number of currently executing client receive operations",
+	})
+
 	currentlyFlushingError = errors.New("CurrentlyFlushingError")
 
 	currentlyShuttingDownError = errors.New("currentlyShuttingDownError")
@@ -205,7 +210,7 @@ func (self *MemcacheFileWriter) WriteCompressed(
 	data []byte,
 	logical_offset uint64,
 	uncompressed_size int) (int, error) {
-	if uncompressed_size > constants.MEMORY_LARGE {
+	if uncompressed_size > constants.MAX_MEMORY_LARGE {
 		return 0, utils.MemoryError
 	}
 
@@ -587,11 +592,16 @@ func NewMemcacheFileStore(
 		data_cache: make(map[string]*MemcacheFileWriter),
 		concurrency: utils.NewConcurrencyControl(
 			int(max_writers), time.Hour),
-		max_age:           time.Duration(max_age) * time.Millisecond,
-		min_age:           time.Duration(ttl) * time.Millisecond,
-		pool:              pond.NewPool(int(max_writers)),
+		max_age: time.Duration(max_age) * time.Millisecond,
+		min_age: time.Duration(ttl) * time.Millisecond,
+		pool: pond.NewPool(int(max_writers),
+			pond.WithContext(ctx),
+			pond.WithQueueSize(2),
+			pond.WithoutPanicRecovery()),
 		target_memory_use: target_memory_use,
 	}
+
+	result.concurrency.SetGauge(metricConcurrency)
 
 	// It is very useful to inspect the writer states.
 	debug.RegisterProfileWriter(debug.ProfileWriterInfo{

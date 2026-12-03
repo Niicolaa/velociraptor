@@ -54,7 +54,8 @@ func (self *AddSecretFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
-	err = secrets.AddSecret(ctx, scope, arg.Type, arg.Name, arg.Secret)
+	principal := vql_subsystem.GetPrincipal(scope)
+	err = secrets.AddSecret(ctx, scope, arg.Type, arg.Name, arg.Secret, principal)
 	if err != nil {
 		scope.Log("secret_add: %v", err)
 		return vfilter.Null{}
@@ -66,10 +67,12 @@ func (self *AddSecretFunction) Call(ctx context.Context,
 func (self AddSecretFunction) Info(
 	scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "secret_add",
-		Doc:      "Add a new secret",
-		ArgType:  type_map.AddType(scope, &AddSecretFunctionArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.SERVER_ADMIN).Build(),
+		Name:    "secret_add",
+		Doc:     "Add a new secret",
+		ArgType: type_map.AddType(scope, &AddSecretFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.SERVER_ADMIN).Build(),
 	}
 }
 

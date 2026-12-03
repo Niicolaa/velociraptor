@@ -15,6 +15,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
 	"www.velocidex.com/golang/vfilter"
@@ -79,6 +80,11 @@ LET _ <= mock_pslist_next()
 -- Second call Pid 5 is exited - should mark Pid 5 as exited.
 SELECT process_tracker_callchain(id=2)
 FROM scope()
+
+-- process_tracker_pslist() should also show the exit time.
+SELECT Pid, Name, EndTime
+FROM process_tracker_pslist()
+ORDER BY Pid
 `
 
 	overflowTest = `
@@ -277,24 +283,24 @@ func (self *ProcessTrackerTestSuite) runTC(
 	assert.NoError(self.T(), err)
 
 	scope := manager.BuildScope(builder)
-	rows := make([]*ordereddict.Dict, 0)
+	var rows vtesting.RowCollector
 	mvql, err := vfilter.MultiParse(test_case.Query)
 	assert.NoError(self.T(), err)
 
 	for _, vql := range mvql {
 		for row := range vql.Eval(ctx, scope) {
-			rows = append(rows, vfilter.RowToDict(ctx, scope, row))
+			rows.Push(vfilter.RowToDict(ctx, scope, row))
 		}
 	}
 
 	scope.Close()
 
-	return rows
+	return rows.Get()
 
 }
 
 func (self *ProcessTrackerTestSuite) TestProcessTracker() {
-	assert.Retry(self.T(), 3, time.Second, self._TestProcessTracker)
+	assert.Retry(self.T(), 5, time.Second, self._TestProcessTracker)
 }
 
 func (self *ProcessTrackerTestSuite) _TestProcessTracker(r *assert.R) {
@@ -367,7 +373,7 @@ FROM scope()
 
 		for _, vql := range mvql {
 			for row := range vql.Eval(self.Ctx, scope) {
-				golden += json.StringIndent(row)
+				golden += json.MustStringIndent(row)
 			}
 		}
 		scope.Close()

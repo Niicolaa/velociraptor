@@ -1,3 +1,4 @@
+
 syntax = "proto3";
 
 import "proto/semantic.proto";
@@ -31,17 +32,32 @@ message VelociraptorUser {
         }];
     bytes password_salt = 3;
 
+    // For API Keys, the indentity is verified via a cetificate
+    // name. This means that the certificate can not be revoked in
+    // future. Recent versions of Velociraptor record the certificate
+    // fingerprint in the user record and pin this certificate in the
+    // API call. This allows certificates to be rotated easily as the
+    // fingerprint can be changed in future.
+    bytes certificate_fingerprint = 16;
+
     string email = 4;
     string picture = 5;
     bool verified_email = 6;
 
-    bool read_only = 7 [(sem_type) = {
-            description: "A read only user can use the GUI but is not allowed to launch flows or hunts.",
-        }];
+    // Many IdP use a unique ID for the user - we track it with the
+    // username as we can verify against the oid. For example,
+    // changing the user's email will retain the original OID so we
+    // wont be confused.
+    string oid = 14;
 
-    bool locked = 8 [(sem_type) = {
-           description: "If set the user is not allowed to log in.",
-        }];
+    // Deprecated
+    bool read_only = 7;
+
+    // If set the user is not allowed to log in.
+    bool locked = 8;
+
+    // If this is set, the user is a superuser.
+    bool user_is_superuser = 15;
 
     ApiClientACL Permissions = 9;
 

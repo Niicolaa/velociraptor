@@ -10,7 +10,6 @@
           'base_path': "{{.BasePath}}",
           'OrgId': "{{.OrgId}}",
       };
-      window.CsrfToken = "{{.CsrfToken}}";
       window.base_path = "{{.BasePath}}";
       /// Support development
       if (window.base_path.substring(0,2) === "\{\{") {
@@ -28,8 +27,11 @@
     <script type="text/javascript">
       // Used to launch the application in an error state - allows the
       // user to interact with the react web app without being logged in.
-      window.ErrorState = {{ if .ErrState }}{{.ErrState}}{{else}}[]{{end}};
-
+      window.ErrorState = {{ if .ErrState -}}
+        JSON.parse({{.ErrState}});
+      {{- else -}}
+      []
+      {{- end -}};
     </script>
 
     <title>Velociraptor Response and Monitoring</title>
